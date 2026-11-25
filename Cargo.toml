@@ -1,0 +1,18 @@
+[package]
+name = "cachedialect"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Semantic invalidation for embedded relational query result caches"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cachedialect"
+path = "src/bin/cachedialect.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
