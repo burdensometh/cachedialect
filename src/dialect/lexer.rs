@@ -180,8 +180,22 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
             a if a == '_' || a.is_ascii_alphabetic() => {
                 let start = i;
                 i += 1;
-                while i < chars.len() && (chars[i] == '_' || chars[i].is_ascii_alphanumeric()) {
-                    i += 1;
+                // Qualified names such as `users.plan_id` are lexed as a
+                // single word so `.` never has to be a standalone token. A `.`
+                // must be followed by another identifier character.
+                loop {
+                    while i < chars.len() && (chars[i] == '_' || chars[i].is_ascii_alphanumeric()) {
+                        i += 1;
+                    }
+                    if i < chars.len()
+                        && chars[i] == '.'
+                        && i + 1 < chars.len()
+                        && (chars[i + 1] == '_' || chars[i + 1].is_ascii_alphabetic())
+                    {
+                        i += 2;
+                    } else {
+                        break;
+                    }
                 }
                 let word: String = chars[start..i].iter().collect();
                 tokens.push(Token::Word(word.to_ascii_lowercase()));

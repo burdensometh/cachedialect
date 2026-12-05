@@ -1,4 +1,4 @@
-use super::evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
+use super::evidence::{ColumnReadSet, JoinDependency, QueryEvidence, TopKFrontier};
 use super::interval::{Bound, Interval, IntervalSet};
 use crate::dialect::{CmpOp, Expr, Literal, Query, SelectItem, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,16 @@ pub fn analyze_query(
     params: &[Value],
     result_rows: &[BTreeMap<String, Value>],
     primary_key: &str,
+) -> Result<QueryEvidence, AnalysisError> {
+    analyze_query_with_join(query, params, result_rows, primary_key, None)
+}
+
+pub fn analyze_query_with_join(
+    query: &Query,
+    params: &[Value],
+    result_rows: &[BTreeMap<String, Value>],
+    primary_key: &str,
+    join: Option<JoinDependency>,
 ) -> Result<QueryEvidence, AnalysisError> {
     let mut reads = ColumnReadSet::default();
     for item in &query.projection {
@@ -60,6 +70,29 @@ pub fn analyze_query(
         None
     };
 
+    if let Some(join) = &join {
+        // The join path carries its own canonical predicate and frontier is
+        // deliberately left unset: join invalidation is conservative enough
+        // that a matching left row always retires the entry, so no top-k
+        // frontier is needed to stay correct.
+        return Ok(QueryEvidence {
+            version: 2,
+            table: query.table.clone(),
+            predicate: join.predicate.clone(),
+            params: params.to_vec(),
+            reads,
+            intervals: IntervalSet {
+                intervals: Vec::new(),
+                complete: false,
+            },
+            observed_keys: BTreeSet::new(),
+            frontier: None,
+            result_rows: result_rows.len(),
+            complete_for_predicate: true,
+            join: Some(join.clone()),
+        });
+    }
+
     Ok(QueryEvidence {
         version: 2,
         table: query.table.clone(),
@@ -71,6 +104,7 @@ pub fn analyze_query(
         frontier,
         result_rows: result_rows.len(),
         complete_for_predicate: true,
+        join: None,
     })
 }
 

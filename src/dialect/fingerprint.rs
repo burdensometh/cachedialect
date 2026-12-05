@@ -26,8 +26,22 @@ pub fn fingerprint(query: &Query) -> Fingerprint {
         .collect::<Vec<_>>()
         .join(",");
     let canonical = format!(
-        "select:{projection}|from:{}|where:{}|order:{order}|limit:{}",
+        "select:{projection}|from:{}|join:{}|where:{}|order:{order}|limit:{}",
         query.table,
+        query
+            .join
+            .as_ref()
+            .map(|join| {
+                // `a = b` and `b = a` describe the same equi-join, so order the
+                // operands canonically before hashing.
+                let (first, second) = if join.a <= join.b {
+                    (join.a.as_str(), join.b.as_str())
+                } else {
+                    (join.b.as_str(), join.a.as_str())
+                };
+                format!("{}:{first}={second}", join.table)
+            })
+            .unwrap_or_else(|| "-".into()),
         expr_key(&query.predicate, false),
         query
             .limit

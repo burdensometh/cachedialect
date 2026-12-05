@@ -1,4 +1,4 @@
-use super::ast::{CmpOp, Expr, Literal, OrderTerm, Query, SelectItem, Value};
+use super::ast::{CmpOp, Expr, Join, Literal, OrderTerm, Query, SelectItem, Value};
 use super::lexer::{lex, LexError, Token};
 use std::fmt::{Display, Formatter};
 
@@ -44,6 +44,20 @@ impl Parser {
         let projection = self.projection()?;
         self.word("from")?;
         let table = self.identifier()?;
+        let join = if self.peek_word("join") {
+            self.pos += 1;
+            let right = self.identifier()?;
+            self.word("on")?;
+            let a = self.identifier()?;
+            let op = self.next();
+            if op != Some(Token::Eq) {
+                return self.err("JOIN ON expects an equality between two columns");
+            }
+            let b = self.identifier()?;
+            Some(Join { table: right, a, b })
+        } else {
+            None
+        };
         let predicate = if self.peek_word("where") {
             self.pos += 1;
             self.or_expr()?
@@ -76,6 +90,7 @@ impl Parser {
             table,
             projection,
             predicate,
+            join,
             order_by,
             limit,
         })
@@ -281,5 +296,7 @@ fn is_keyword(value: &str) -> bool {
             | "limit"
             | "asc"
             | "desc"
+            | "join"
+            | "on"
     )
 }

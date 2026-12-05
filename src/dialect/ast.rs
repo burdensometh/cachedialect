@@ -237,11 +237,25 @@ pub struct OrderTerm {
     pub descending: bool,
 }
 
+/// An inner equi-join against a second table.
+///
+/// `a` and `b` are the two operands of the `ON` predicate. They may be
+/// qualified (`users.plan_id`) or bare when the name is unambiguous across
+/// the two joined tables. The executor resolves which side each operand
+/// belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub table: String,
+    pub a: String,
+    pub b: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
     pub table: String,
     pub projection: Vec<SelectItem>,
     pub predicate: Expr,
+    pub join: Option<Join>,
     pub order_by: Vec<OrderTerm>,
     pub limit: Option<usize>,
 }

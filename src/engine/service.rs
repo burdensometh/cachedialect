@@ -3,7 +3,7 @@ use crate::cache::{
     CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
 };
 use crate::changefeed::{ApplyReport, Consumer, ConsumerError};
-use crate::dependency::analyze_query;
+use crate::dependency::{analyze_query_with_join, JoinDependency};
 use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, Value};
 use std::fmt::{Display, Formatter};
 
@@ -205,13 +205,24 @@ impl CacheDialect {
         let mut published = None;
         let mut publish_rejection = None;
         if mode != CacheMode::Bypass && self.cache.feed_safe() {
-            let table = self
+            let join: Option<JoinDependency> = execution.join.clone();
+            let base_table = match &join {
+                Some(join) => &join.left,
+                None => &query.table,
+            };
+            let primary_key = self
                 .database
-                .table(&query.table)
+                .table(base_table)
+                .map(|t| t.primary_key.clone())
                 .expect("executor checked table");
-            let evidence =
-                analyze_query(&query, params, &execution.evidence_rows, &table.primary_key)
-                    .map_err(|v| ServiceError::Binding(v.to_string()))?;
+            let evidence = analyze_query_with_join(
+                &query,
+                params,
+                &execution.evidence_rows,
+                &primary_key,
+                join,
+            )
+            .map_err(|v| ServiceError::Binding(v.to_string()))?;
             match self
                 .cache
                 .publish(key, execution.rows.clone(), evidence, view)

@@ -39,6 +39,31 @@ pub struct TopKFrontier {
     pub limit: usize,
 }
 
+/// Per-side dependency facts for an inner equi-join.
+///
+/// `predicate` is the query predicate with column references resolved to
+/// `table.column` form wherever the resolution is unambiguous.
+/// `left_predicate` is that predicate with every right-table leaf replaced by
+/// `TRUE`, so evaluating it against a left row tells us whether that left row
+/// *could* participate in any join result. `left_candidates` holds the encoded
+/// join-key values of those left rows. A right-table change is related to the
+/// cached result exactly when its join-key value appears in that set, which is
+/// what keeps a plan used only by an unrelated region from retiring the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinDependency {
+    pub left: String,
+    pub right: String,
+    pub left_key: String,
+    pub right_key: String,
+    pub left_pk: String,
+    pub right_pk: String,
+    pub left_reads: ColumnReadSet,
+    pub right_reads: ColumnReadSet,
+    pub left_candidates: BTreeSet<String>,
+    pub left_predicate: Expr,
+    pub predicate: Expr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryEvidence {
     pub version: u8,
@@ -51,6 +76,7 @@ pub struct QueryEvidence {
     pub frontier: Option<TopKFrontier>,
     pub result_rows: usize,
     pub complete_for_predicate: bool,
+    pub join: Option<JoinDependency>,
 }
 
 impl QueryEvidence {
@@ -72,6 +98,7 @@ impl QueryEvidence {
             frontier: None,
             result_rows: 0,
             complete_for_predicate: false,
+            join: None,
         }
     }
 
