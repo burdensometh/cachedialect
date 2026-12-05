@@ -1,5 +1,5 @@
 use crate::dependency::{QueryEvidence, RowImage};
-use crate::dialect::Fingerprint;
+use crate::dialect::{DayContextKey, Fingerprint};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -9,11 +9,18 @@ pub type CachedRows = Arc<Vec<RowImage>>;
 pub struct CacheKey {
     pub fingerprint: Fingerprint,
     pub bound: String,
+    /// Business-day interpretation context. `Some` exactly when the query
+    /// depends on `business_day(...)` or `current_business_day`, so identical
+    /// SQL and bound values only hit when the session timezone and calendar
+    /// version also match.
+    pub day: Option<DayContextKey>,
 }
 
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint && self.bound == other.bound
+        self.fingerprint == other.fingerprint
+            && self.bound == other.bound
+            && self.day == other.day
     }
 }
 
@@ -21,6 +28,7 @@ impl Hash for CacheKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.fingerprint.hash(state);
         self.bound.hash(state);
+        self.day.hash(state);
     }
 }
 

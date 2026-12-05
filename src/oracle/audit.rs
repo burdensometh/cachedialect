@@ -1,4 +1,5 @@
 use crate::cache::CacheStats;
+use crate::dialect::DayContextKey;
 use crate::engine::CacheDialect;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub struct AuditEntry {
     pub feed_watermark: u64,
     pub evidence_version: u8,
     pub reusable: bool,
+    pub day_context: Option<DayContextKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub fn audit_cache(service: &CacheDialect) -> AuditSnapshot {
             feed_watermark: entry.feed_watermark,
             evidence_version: entry.evidence.version,
             reusable: entry.evidence.reusable_semantically(),
+            day_context: entry.key.day,
         })
         .collect();
     AuditSnapshot {

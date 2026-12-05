@@ -1,10 +1,15 @@
 use super::{execute, Column, Database, DatabaseError, Row, WriteOp};
 use crate::cache::{
-    CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
+    CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, CapturedDayContext,
+    ReadView,
 };
 use crate::changefeed::{ApplyReport, Consumer, ConsumerError};
 use crate::dependency::analyze_query;
-use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, Value};
+use crate::dialect::{
+    bound_key, fingerprint, parse_query, BusinessDayContext, CalendarRules, ParseError, Query,
+    Value, MAX_TIMEZONE_MINUTES, MIN_TIMEZONE_MINUTES,
+};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +47,7 @@ pub enum ServiceError {
     Cache(CacheError),
     Consumer(ConsumerError),
     Binding(String),
+    Session(String),
     RequiredHitMiss,
 }
 
@@ -53,6 +59,7 @@ impl Display for ServiceError {
             Self::Cache(e) => Display::fmt(e, f),
             Self::Consumer(e) => Display::fmt(e, f),
             Self::Binding(e) => write!(f, "query binding: {e}"),
+            Self::Session(e) => write!(f, "session: {e}"),
             Self::RequiredHitMiss => write!(f, "cache hit was required"),
         }
     }
@@ -87,6 +94,13 @@ pub struct CacheDialect {
     consumer: Consumer,
     next_transaction_id: u64,
     next_sequence: u64,
+    session_timezone_minutes: Option<i32>,
+    /// Every calendar version ever published, oldest first. Old versions are
+    /// retained so read views captured before a calendar update keep their
+    /// original interpretation.
+    calendars: BTreeMap<u64, CalendarRules>,
+    /// Logical clock (epoch seconds) driving `current_business_day`.
+    now_epoch_seconds: i64,
 }
 
 impl Default for CacheDialect {
@@ -103,6 +117,9 @@ impl CacheDialect {
             consumer: Consumer::new(1),
             next_transaction_id: 1,
             next_sequence: 1,
+            session_timezone_minutes: None,
+            calendars: BTreeMap::from([(1, CalendarRules::default())]),
+            now_epoch_seconds: 0,
         }
     }
     pub fn database(&self) -> &Database {
@@ -120,8 +137,78 @@ impl CacheDialect {
     pub fn stats(&self) -> CacheStats {
         self.cache.stats()
     }
+
+    /// Set the session timezone (minutes east of UTC). Business-day queries
+    /// are rejected while no session timezone is configured; the engine never
+    /// falls back to a server-default timezone.
+    pub fn set_session_timezone_minutes(
+        &mut self,
+        timezone_minutes: i32,
+    ) -> Result<(), ServiceError> {
+        if !(MIN_TIMEZONE_MINUTES..=MAX_TIMEZONE_MINUTES).contains(&timezone_minutes) {
+            return Err(ServiceError::Session(format!(
+                "timezone offset {timezone_minutes} minutes is outside \
+                 {MIN_TIMEZONE_MINUTES}..={MAX_TIMEZONE_MINUTES}"
+            )));
+        }
+        self.session_timezone_minutes = Some(timezone_minutes);
+        Ok(())
+    }
+    pub fn clear_session_timezone(&mut self) {
+        self.session_timezone_minutes = None;
+    }
+    pub fn session_timezone_minutes(&self) -> Option<i32> {
+        self.session_timezone_minutes
+    }
+
+    /// The current calendar version.
+    pub fn calendar_version(&self) -> u64 {
+        *self
+            .calendars
+            .keys()
+            .max()
+            .expect("at least one calendar version")
+    }
+    pub fn calendar_rules(&self) -> &CalendarRules {
+        &self.calendars[&self.calendar_version()]
+    }
+    /// Publish a new calendar version. Only results that reference the
+    /// calendar (via `business_day(...)` or `current_business_day`) are
+    /// affected: they re-execute under the new version, while unrelated
+    /// cached results stay valid and previously opened read views keep the
+    /// version they captured.
+    pub fn update_calendar(
+        &mut self,
+        update: impl FnOnce(&mut CalendarRules),
+    ) -> u64 {
+        let mut next = self.calendar_rules().clone();
+        update(&mut next);
+        let version = self.calendar_version() + 1;
+        self.calendars.insert(version, next);
+        version
+    }
+
+    /// Set the logical clock used to resolve `current_business_day`.
+    pub fn set_clock(&mut self, epoch_seconds: i64) {
+        self.now_epoch_seconds = epoch_seconds;
+    }
+    pub fn advance_clock(&mut self, delta_seconds: i64) {
+        self.now_epoch_seconds = self.now_epoch_seconds.saturating_add(delta_seconds);
+    }
+    pub fn clock(&self) -> i64 {
+        self.now_epoch_seconds
+    }
+
     pub fn begin_read(&self) -> ReadView {
-        self.cache.open_view()
+        let mut view = self.cache.open_view();
+        view.day = self.session_timezone_minutes.map(|timezone_minutes| {
+            CapturedDayContext {
+                timezone_minutes,
+                calendar_version: self.calendar_version(),
+                now_epoch_seconds: self.now_epoch_seconds,
+            }
+        });
+        view
     }
 
     pub fn create_table(
@@ -176,10 +263,12 @@ impl CacheDialect {
         mode: CacheMode,
         view: ReadView,
     ) -> Result<QueryOutcome, ServiceError> {
-        let query = parse_query(sql)?;
+        let mut query = parse_query(sql)?;
+        let day_context = self.day_context_for(&mut query, &view)?;
         let key = CacheKey {
             fingerprint: fingerprint(&query),
             bound: bound_key(&query, params).map_err(ServiceError::Binding)?,
+            day: day_context.as_ref().map(BusinessDayContext::key),
         };
         if mode != CacheMode::Bypass {
             match self.cache.lookup(&key, view) {
@@ -201,7 +290,13 @@ impl CacheDialect {
                 CacheLookup::Miss | CacheLookup::Unsafe => {}
             }
         }
-        let execution = execute(&self.database, &query, params, view.generation)?;
+        let execution = execute(
+            &self.database,
+            &query,
+            params,
+            view.generation,
+            day_context.as_ref(),
+        )?;
         let mut published = None;
         let mut publish_rejection = None;
         if mode != CacheMode::Bypass && self.cache.feed_safe() {
@@ -209,9 +304,14 @@ impl CacheDialect {
                 .database
                 .table(&query.table)
                 .expect("executor checked table");
-            let evidence =
-                analyze_query(&query, params, &execution.evidence_rows, &table.primary_key)
-                    .map_err(|v| ServiceError::Binding(v.to_string()))?;
+            let evidence = analyze_query(
+                &query,
+                params,
+                &execution.evidence_rows,
+                &table.primary_key,
+                day_context,
+            )
+            .map_err(|v| ServiceError::Binding(v.to_string()))?;
             match self
                 .cache
                 .publish(key, execution.rows.clone(), evidence, view)
@@ -230,6 +330,46 @@ impl CacheDialect {
             published,
             publish_rejection,
         })
+    }
+
+    /// Resolve the business-day interpretation for a query running under a
+    /// read view. Returns `None` for queries that do not reference the
+    /// business-day surface; such queries are independent of the session
+    /// timezone, the calendar version, and the clock.
+    fn day_context_for(
+        &self,
+        query: &mut Query,
+        view: &ReadView,
+    ) -> Result<Option<BusinessDayContext>, ServiceError> {
+        if !query.uses_business_day() {
+            return Ok(None);
+        }
+        let captured = view.day.ok_or_else(|| {
+            ServiceError::Session(
+                "business_day queries require an explicit session timezone; \
+                 no server-default timezone is assumed"
+                    .to_string(),
+            )
+        })?;
+        let calendar = self
+            .calendars
+            .get(&captured.calendar_version)
+            .ok_or_else(|| {
+                ServiceError::Session(format!(
+                    "calendar version {} captured by this read view is no longer available",
+                    captured.calendar_version
+                ))
+            })?;
+        let context = BusinessDayContext {
+            timezone_minutes: captured.timezone_minutes,
+            calendar_version: captured.calendar_version,
+            calendar: calendar.clone(),
+        };
+        // Bind `current_business_day` to the day captured when the read view
+        // opened, so a read that started before midnight keeps its original
+        // interpretation while new queries adopt the new business day.
+        query.resolve_current_business_day(&context.business_day_date(captured.now_epoch_seconds));
+        Ok(Some(context))
     }
 
     pub fn reconcile_feed(&mut self) {

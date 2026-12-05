@@ -1,5 +1,5 @@
-use super::{Database, DatabaseError, Row};
-use crate::dialect::{Query, SelectItem, Value};
+use super::{ColumnType, Database, DatabaseError, Row};
+use crate::dialect::{BusinessDayContext, ColumnRef, Query, SelectItem, Value};
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub fn execute(
     query: &Query,
     params: &[Value],
     generation: u64,
+    day: Option<&BusinessDayContext>,
 ) -> Result<Execution, DatabaseError> {
     let table = database
         .table(&query.table)
@@ -26,7 +27,7 @@ pub fn execute(
         scanned += 1;
         let is_match = query
             .predicate
-            .evaluate(|column| row.get(column).cloned(), params)
+            .evaluate(|column| row.get(column).cloned(), params, day)
             .map_err(DatabaseError::InvalidRow)?;
         if is_match {
             matched.push(row.clone());
@@ -69,8 +70,23 @@ pub fn execute(
 }
 
 fn validate_query(table: &super::Table, query: &Query) -> Result<(), DatabaseError> {
+    let mut refs = Vec::new();
+    query.predicate.visit_column_refs(&mut refs);
+    for column in refs {
+        let schema = table
+            .columns
+            .get(column.base())
+            .ok_or_else(|| unknown_column(table, column.base()))?;
+        if let ColumnRef::BusinessDay(base) = &column {
+            if schema.kind != ColumnType::Int {
+                return Err(DatabaseError::InvalidRow(format!(
+                    "business_day({base}) expects an integer timestamp column, found {:?}",
+                    schema.kind
+                )));
+            }
+        }
+    }
     let mut referenced = Vec::new();
-    query.predicate.visit_columns(&mut referenced);
     referenced.extend(query.order_by.iter().map(|v| v.column.clone()));
     referenced.extend(query.projection.iter().filter_map(|v| match v {
         SelectItem::Column(c) => Some(c.clone()),
@@ -78,13 +94,17 @@ fn validate_query(table: &super::Table, query: &Query) -> Result<(), DatabaseErr
     }));
     for column in referenced {
         if !table.columns.contains_key(&column) {
-            return Err(DatabaseError::InvalidRow(format!(
-                "query references unknown column {}.{column}",
-                table.name
-            )));
+            return Err(unknown_column(table, &column));
         }
     }
     Ok(())
+}
+
+fn unknown_column(table: &super::Table, column: &str) -> DatabaseError {
+    DatabaseError::InvalidRow(format!(
+        "query references unknown column {}.{column}",
+        table.name
+    ))
 }
 
 fn project(row: &Row, projection: &[SelectItem]) -> Row {

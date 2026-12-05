@@ -1,4 +1,4 @@
-use super::ast::{CmpOp, Expr, Literal, OrderTerm, Query, SelectItem, Value};
+use super::ast::{CmpOp, ColumnRef, Expr, Literal, OrderTerm, Query, SelectItem, Value};
 use super::lexer::{lex, LexError, Token};
 use std::fmt::{Display, Formatter};
 
@@ -158,7 +158,7 @@ impl Parser {
             self.expect(Token::RParen, "expected closing parenthesis")?;
             return Ok(expr);
         }
-        let column = self.identifier()?;
+        let column = self.column_ref()?;
         if self.peek_word("between") {
             self.pos += 1;
             let low = self.literal()?;
@@ -201,6 +201,17 @@ impl Parser {
         Ok(Expr::Compare { column, op, value })
     }
 
+    fn column_ref(&mut self) -> Result<ColumnRef, ParseError> {
+        let name = self.identifier()?;
+        if name == "business_day" && matches!(self.peek(), Some(Token::LParen)) {
+            self.pos += 1;
+            let base = self.identifier()?;
+            self.expect(Token::RParen, "business_day expects a closing parenthesis")?;
+            return Ok(ColumnRef::BusinessDay(base));
+        }
+        Ok(ColumnRef::Column(name))
+    }
+
     fn literal(&mut self) -> Result<Literal, ParseError> {
         match self.next() {
             Some(Token::Number(v)) => Ok(Literal::Value(Value::Int(v))),
@@ -209,6 +220,9 @@ impl Parser {
             Some(Token::Word(v)) if v == "null" => Ok(Literal::Value(Value::Null)),
             Some(Token::Word(v)) if v == "true" => Ok(Literal::Value(Value::Bool(true))),
             Some(Token::Word(v)) if v == "false" => Ok(Literal::Value(Value::Bool(false))),
+            Some(Token::Word(v)) if v == "current_business_day" => {
+                Ok(Literal::CurrentBusinessDay)
+            }
             _ => self.err("expected literal or parameter"),
         }
     }

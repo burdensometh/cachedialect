@@ -8,4 +8,4 @@ pub use persist::{
     load_cache_file, save_cache_file, write_v1_sample, PersistError, PersistedCache,
 };
 pub use store::{CacheError, CacheLookup, CacheStats, CacheStore, FaultPoint};
-pub use view::ReadView;
+pub use view::{CapturedDayContext, ReadView};

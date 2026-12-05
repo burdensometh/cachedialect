@@ -115,6 +115,7 @@ impl CacheStore {
         ReadView {
             generation: self.generation,
             feed_watermark: self.feed_watermark,
+            day: None,
         }
     }
     pub fn entries(&self) -> impl Iterator<Item = &CacheEntry> {

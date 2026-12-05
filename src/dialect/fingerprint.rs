@@ -55,6 +55,7 @@ fn literal_key(value: &Literal, erase_parameter_index: bool) -> String {
         Literal::Value(v) => format!("lit:{}", v.encode()),
         Literal::Parameter(_) if erase_parameter_index => "param:?".into(),
         Literal::Parameter(i) => format!("param:{i}"),
+        Literal::CurrentBusinessDay => "current_business_day".into(),
     }
 }
 
@@ -62,12 +63,14 @@ fn expr_key(expr: &Expr, include_parameter_index: bool) -> String {
     match expr {
         Expr::True => "true".into(),
         Expr::Compare { column, op, value } => format!(
-            "cmp:{column}:{}:{}",
+            "cmp:{}:{}:{}",
+            column.key(),
             op.symbol(),
             literal_key(value, !include_parameter_index)
         ),
         Expr::Between { column, low, high } => format!(
-            "between:{column}:{}:{}",
+            "between:{}:{}:{}",
+            column.key(),
             literal_key(low, !include_parameter_index),
             literal_key(high, !include_parameter_index)
         ),
@@ -77,9 +80,9 @@ fn expr_key(expr: &Expr, include_parameter_index: bool) -> String {
                 .map(|v| literal_key(v, !include_parameter_index))
                 .collect::<Vec<_>>();
             values.sort();
-            format!("in:{column}:{}", values.join(","))
+            format!("in:{}:{}", column.key(), values.join(","))
         }
-        Expr::IsNull { column, negated } => format!("null:{column}:{negated}"),
+        Expr::IsNull { column, negated } => format!("null:{}:{negated}", column.key()),
         Expr::And(items) => {
             let mut keys = flatten(items, true)
                 .iter()
@@ -115,12 +118,14 @@ fn collect_bound(expr: &Expr, params: &[Value], out: &mut Vec<String>) -> Result
     match expr {
         Expr::True | Expr::IsNull { .. } => {}
         Expr::Compare { column, op, value } => out.push(format!(
-            "{column}:{}:{}",
+            "{}:{}:{}",
+            column.key(),
             op.symbol(),
             value.resolve(params)?.encode()
         )),
         Expr::Between { column, low, high } => out.push(format!(
-            "{column}:between:{}:{}",
+            "{}:between:{}:{}",
+            column.key(),
             low.resolve(params)?.encode(),
             high.resolve(params)?.encode()
         )),
@@ -130,7 +135,7 @@ fn collect_bound(expr: &Expr, params: &[Value], out: &mut Vec<String>) -> Result
                 .map(|v| v.resolve(params).map(|x| x.encode()))
                 .collect::<Result<Vec<_>, _>>()?;
             bound.sort();
-            out.push(format!("{column}:in:{}", bound.join(",")));
+            out.push(format!("{}:in:{}", column.key(), bound.join(",")));
         }
         Expr::And(items) | Expr::Or(items) => {
             let mut nested = Vec::new();

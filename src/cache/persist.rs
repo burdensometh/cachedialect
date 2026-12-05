@@ -1,6 +1,6 @@
 use super::{CacheEntry, CacheKey, CacheStore};
 use crate::dependency::{QueryEvidence, RowImage};
-use crate::dialect::{Fingerprint, Value};
+use crate::dialect::{DayContextKey, Fingerprint, Value};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::fs;
@@ -39,17 +39,18 @@ pub struct PersistedCache {
 pub fn save_cache_file(path: impl AsRef<Path>, store: &CacheStore) -> Result<(), PersistError> {
     let path = path.as_ref();
     let tmp = temp_path(path);
-    let mut text = String::from("cachedialect-cache-v2\n");
+    let mut text = String::from("cachedialect-cache-v3\n");
     for entry in store.entries() {
         text.push_str(&format!(
-            "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             entry.id,
             entry.key.fingerprint.hash,
             hex(&entry.key.fingerprint.canonical),
             hex(&entry.key.bound),
             entry.published_generation,
             entry.feed_watermark,
-            hex(&entry.evidence.table)
+            hex(&entry.evidence.table),
+            encode_day_context(&entry.key.day)
         ));
         for row in entry.rows.iter() {
             text.push_str("row");
@@ -100,6 +101,7 @@ pub fn load_cache_file(
     let version = match header {
         "cachedialect-cache-v1" => 1,
         "cachedialect-cache-v2" => 2,
+        "cachedialect-cache-v3" => 3,
         _ => return Err(PersistError::Invalid("unknown header".into())),
     };
     let mut imported = 0;
@@ -108,6 +110,33 @@ pub fn load_cache_file(
     for line in lines {
         let fields = line.split('\t').collect::<Vec<_>>();
         match fields.first().copied() {
+            Some("entry") if version == 3 && fields.len() == 9 => {
+                flush(&mut current, store, version, &mut imported, &mut reusable)?;
+                let id = parse_u64(fields[1])?;
+                let hash = parse_u64(fields[2])?;
+                let canonical = unhex(fields[3])?;
+                let bound = unhex(fields[4])?;
+                let generation = parse_u64(fields[5])?;
+                let watermark = parse_u64(fields[6])?;
+                let table = unhex(fields[7])?;
+                let day = decode_day_context(fields[8])?;
+                current = Some((
+                    id,
+                    CacheKey {
+                        fingerprint: Fingerprint {
+                            version: 3,
+                            canonical,
+                            hash,
+                        },
+                        bound,
+                        day,
+                    },
+                    generation,
+                    watermark,
+                    table,
+                    Vec::new(),
+                ));
+            }
             Some("entry") if version == 2 && fields.len() == 8 => {
                 flush(&mut current, store, version, &mut imported, &mut reusable)?;
                 let id = parse_u64(fields[1])?;
@@ -126,6 +155,7 @@ pub fn load_cache_file(
                             hash,
                         },
                         bound,
+                        day: None,
                     },
                     generation,
                     watermark,
@@ -147,6 +177,7 @@ pub fn load_cache_file(
                             canonical,
                         },
                         bound: String::new(),
+                        day: None,
                     },
                     0,
                     0,
@@ -213,6 +244,32 @@ fn temp_path(path: &Path) -> PathBuf {
     let mut value = path.as_os_str().to_os_string();
     value.push(".tmp");
     PathBuf::from(value)
+}
+
+fn encode_day_context(day: &Option<DayContextKey>) -> String {
+    match day {
+        None => "-".to_string(),
+        Some(key) => format!("{}:{}", key.timezone_minutes, key.calendar_version),
+    }
+}
+
+fn decode_day_context(value: &str) -> Result<Option<DayContextKey>, PersistError> {
+    if value == "-" {
+        return Ok(None);
+    }
+    let (timezone, version) = value
+        .split_once(':')
+        .ok_or_else(|| PersistError::Invalid(format!("bad day context {value}")))?;
+    let timezone_minutes = timezone
+        .parse()
+        .map_err(|_| PersistError::Invalid(format!("bad day context timezone {value}")))?;
+    let calendar_version = version
+        .parse()
+        .map_err(|_| PersistError::Invalid(format!("bad day context version {value}")))?;
+    Ok(Some(DayContextKey {
+        timezone_minutes,
+        calendar_version,
+    }))
 }
 
 fn parse_u64(value: &str) -> Result<u64, PersistError> {

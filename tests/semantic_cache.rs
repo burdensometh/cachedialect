@@ -154,11 +154,11 @@ fn cache_persistence_is_atomic_and_old_samples_are_conservative() {
         .query("select id from users where age >= 18", &[], CacheMode::Use)
         .unwrap();
     let dir = temp_dir("persist");
-    let v2 = dir.join("cache.v2");
-    save_cache_file(&v2, service.cache()).unwrap();
+    let v3 = dir.join("cache.v3");
+    save_cache_file(&v3, service.cache()).unwrap();
     let mut loaded = CacheStore::new();
-    let report = load_cache_file(&v2, &mut loaded).unwrap();
-    assert_eq!(report.format_version, 2);
+    let report = load_cache_file(&v3, &mut loaded).unwrap();
+    assert_eq!(report.format_version, 3);
     assert!(report.imported_entries >= 1);
     assert_eq!(loaded.stats().active_entries, 0);
 

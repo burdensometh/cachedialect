@@ -46,11 +46,12 @@ pub fn classify_change(
         };
     }
 
+    let day = evidence.business_day.as_ref();
     let old_match = old
         .and_then(|row| {
             evidence
                 .predicate
-                .evaluate(|c| row.get(c).cloned(), &evidence.params)
+                .evaluate(|c| row.get(c).cloned(), &evidence.params, day)
                 .ok()
         })
         .unwrap_or(false);
@@ -58,7 +59,7 @@ pub fn classify_change(
         .and_then(|row| {
             evidence
                 .predicate
-                .evaluate(|c| row.get(c).cloned(), &evidence.params)
+                .evaluate(|c| row.get(c).cloned(), &evidence.params, day)
                 .ok()
         })
         .unwrap_or(false);
@@ -123,7 +124,7 @@ mod tests {
     #[test]
     fn detects_row_entering_range_but_ignores_unread_column() {
         let q = parse_query("select id from users where age between 18 and 30").unwrap();
-        let evidence = analyze_query(&q, &[], &[row(1, 20, "a")], "id").unwrap();
+        let evidence = analyze_query(&q, &[], &[row(1, 20, "a")], "id", None).unwrap();
         let old = row(2, 17, "a");
         let new = row(2, 18, "a");
         assert!(classify_change(

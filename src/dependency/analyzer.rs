@@ -1,6 +1,6 @@
 use super::evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
 use super::interval::{Bound, Interval, IntervalSet};
-use crate::dialect::{CmpOp, Expr, Literal, Query, SelectItem, Value};
+use crate::dialect::{BusinessDayContext, CmpOp, Expr, Literal, Query, SelectItem, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
@@ -20,6 +20,7 @@ pub fn analyze_query(
     params: &[Value],
     result_rows: &[BTreeMap<String, Value>],
     primary_key: &str,
+    business_day: Option<BusinessDayContext>,
 ) -> Result<QueryEvidence, AnalysisError> {
     let mut reads = ColumnReadSet::default();
     for item in &query.projection {
@@ -71,6 +72,7 @@ pub fn analyze_query(
         frontier,
         result_rows: result_rows.len(),
         complete_for_predicate: true,
+        business_day,
     })
 }
 
@@ -91,11 +93,18 @@ fn add_intervals(
     match expr {
         Expr::True | Expr::IsNull { .. } => Ok(matches!(expr, Expr::True)),
         Expr::Compare { column, op, value } => {
+            if column.uses_business_day() {
+                // A business-day interval depends on the session timezone and
+                // calendar rules, so it cannot be expressed as a raw column
+                // interval. Mark the set incomplete and let exact predicate
+                // re-evaluation drive invalidation instead.
+                return Ok(false);
+            }
             let value = resolve(value, params)?;
             let interval = match op {
-                CmpOp::Eq => Interval::point(column.clone(), value),
+                CmpOp::Eq => Interval::point(column.base(), value),
                 CmpOp::Gt => Interval {
-                    column: column.clone(),
+                    column: column.base().to_string(),
                     lower: Some(Bound {
                         value,
                         inclusive: false,
@@ -103,7 +112,7 @@ fn add_intervals(
                     upper: None,
                 },
                 CmpOp::Ge => Interval {
-                    column: column.clone(),
+                    column: column.base().to_string(),
                     lower: Some(Bound {
                         value,
                         inclusive: true,
@@ -111,7 +120,7 @@ fn add_intervals(
                     upper: None,
                 },
                 CmpOp::Lt => Interval {
-                    column: column.clone(),
+                    column: column.base().to_string(),
                     lower: None,
                     upper: Some(Bound {
                         value,
@@ -119,7 +128,7 @@ fn add_intervals(
                     }),
                 },
                 CmpOp::Le => Interval {
-                    column: column.clone(),
+                    column: column.base().to_string(),
                     lower: None,
                     upper: Some(Bound {
                         value,
@@ -132,8 +141,11 @@ fn add_intervals(
             Ok(true)
         }
         Expr::Between { column, low, high } => {
+            if column.uses_business_day() {
+                return Ok(false);
+            }
             out.push(Interval {
-                column: column.clone(),
+                column: column.base().to_string(),
                 lower: Some(Bound {
                     value: resolve(low, params)?,
                     inclusive: true,
@@ -146,9 +158,12 @@ fn add_intervals(
             Ok(true)
         }
         Expr::In { column, values } => {
+            if column.uses_business_day() {
+                return Ok(false);
+            }
             if values.len() == 1 {
                 out.push(Interval::point(
-                    column.clone(),
+                    column.base(),
                     resolve(&values[0], params)?,
                 ));
                 Ok(true)

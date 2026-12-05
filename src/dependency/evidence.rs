@@ -1,5 +1,5 @@
 use super::interval::IntervalSet;
-use crate::dialect::{Expr, OrderTerm, Value};
+use crate::dialect::{BusinessDayContext, Expr, OrderTerm, Value};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,6 +51,11 @@ pub struct QueryEvidence {
     pub frontier: Option<TopKFrontier>,
     pub result_rows: usize,
     pub complete_for_predicate: bool,
+    /// The business-day interpretation the predicate was executed under.
+    /// `Some` exactly when the predicate references `business_day(...)` or
+    /// `current_business_day`; change classification re-evaluates rows with
+    /// this snapshot so the original interpretation is preserved.
+    pub business_day: Option<BusinessDayContext>,
 }
 
 impl QueryEvidence {
@@ -72,10 +77,17 @@ impl QueryEvidence {
             frontier: None,
             result_rows: 0,
             complete_for_predicate: false,
+            business_day: None,
         }
     }
 
     pub fn reusable_semantically(&self) -> bool {
-        self.version >= 2 && self.complete_for_predicate
+        // A predicate that depends on the business-day interpretation is only
+        // reusable with its context evidence attached. Records missing that
+        // evidence (for example reopened imports) must re-execute from the
+        // source rather than borrow any default interpretation.
+        self.version >= 2
+            && self.complete_for_predicate
+            && (!self.predicate.uses_business_day() || self.business_day.is_some())
     }
 }

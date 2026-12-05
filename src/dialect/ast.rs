@@ -1,3 +1,4 @@
+use super::business::BusinessDayContext;
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 
@@ -81,6 +82,9 @@ impl Display for Value {
 pub enum Literal {
     Value(Value),
     Parameter(usize),
+    /// The business day of the moment the read view opened, resolved by the
+    /// service against the captured session context before execution.
+    CurrentBusinessDay,
 }
 
 impl Literal {
@@ -91,6 +95,46 @@ impl Literal {
                 .get(index.saturating_sub(1))
                 .cloned()
                 .ok_or_else(|| format!("missing parameter ${index}")),
+            Literal::CurrentBusinessDay => Err(
+                "current_business_day was not resolved against a read view".to_string()
+            ),
+        }
+    }
+}
+
+/// A column reference, optionally lifted to its business day. The business
+/// day of a timestamp column is interpreted in the session timezone against
+/// the session calendar, never in a server-default timezone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnRef {
+    Column(String),
+    BusinessDay(String),
+}
+
+impl ColumnRef {
+    pub fn base(&self) -> &str {
+        match self {
+            ColumnRef::Column(column) | ColumnRef::BusinessDay(column) => column,
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            ColumnRef::Column(column) => column.clone(),
+            ColumnRef::BusinessDay(column) => format!("business_day({column})"),
+        }
+    }
+
+    pub fn uses_business_day(&self) -> bool {
+        matches!(self, ColumnRef::BusinessDay(_))
+    }
+}
+
+impl Display for ColumnRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ColumnRef::Column(column) => write!(f, "{column}"),
+            ColumnRef::BusinessDay(column) => write!(f, "business_day({column})"),
         }
     }
 }
@@ -122,21 +166,21 @@ impl CmpOp {
 pub enum Expr {
     True,
     Compare {
-        column: String,
+        column: ColumnRef,
         op: CmpOp,
         value: Literal,
     },
     Between {
-        column: String,
+        column: ColumnRef,
         low: Literal,
         high: Literal,
     },
     In {
-        column: String,
+        column: ColumnRef,
         values: Vec<Literal>,
     },
     IsNull {
-        column: String,
+        column: ColumnRef,
         negated: bool,
     },
     And(Vec<Expr>),
@@ -145,6 +189,12 @@ pub enum Expr {
 
 impl Expr {
     pub fn visit_columns(&self, out: &mut Vec<String>) {
+        let mut refs = Vec::new();
+        self.visit_column_refs(&mut refs);
+        out.extend(refs.into_iter().map(|r| r.base().to_string()));
+    }
+
+    pub fn visit_column_refs(&self, out: &mut Vec<ColumnRef>) {
         match self {
             Expr::True => {}
             Expr::Compare { column, .. }
@@ -153,20 +203,72 @@ impl Expr {
             | Expr::IsNull { column, .. } => out.push(column.clone()),
             Expr::And(items) | Expr::Or(items) => {
                 for item in items {
-                    item.visit_columns(out);
+                    item.visit_column_refs(out);
                 }
             }
         }
     }
 
-    pub fn evaluate<F>(&self, mut get: F, params: &[Value]) -> Result<bool, String>
+    /// True when the predicate depends on the business-day interpretation:
+    /// either a `business_day(...)` column reference or a
+    /// `current_business_day` literal.
+    pub fn uses_business_day(&self) -> bool {
+        match self {
+            Expr::True => false,
+            Expr::Compare { column, value, .. } => {
+                column.uses_business_day() || literal_uses_current_day(value)
+            }
+            Expr::Between {
+                column, low, high, ..
+            } => {
+                column.uses_business_day()
+                    || literal_uses_current_day(low)
+                    || literal_uses_current_day(high)
+            }
+            Expr::In { column, values } => {
+                column.uses_business_day() || values.iter().any(literal_uses_current_day)
+            }
+            Expr::IsNull { column, .. } => column.uses_business_day(),
+            Expr::And(items) | Expr::Or(items) => items.iter().any(Expr::uses_business_day),
+        }
+    }
+
+    /// Substitute every `current_business_day` literal with the concrete date
+    /// resolved for the read view that this execution runs under.
+    pub fn resolve_current_business_day(&mut self, date: &str) {
+        match self {
+            Expr::True | Expr::IsNull { .. } => {}
+            Expr::Compare { value, .. } => resolve_literal(value, date),
+            Expr::Between { low, high, .. } => {
+                resolve_literal(low, date);
+                resolve_literal(high, date);
+            }
+            Expr::In { values, .. } => {
+                for value in values {
+                    resolve_literal(value, date);
+                }
+            }
+            Expr::And(items) | Expr::Or(items) => {
+                for item in items {
+                    item.resolve_current_business_day(date);
+                }
+            }
+        }
+    }
+
+    pub fn evaluate<F>(
+        &self,
+        mut get: F,
+        params: &[Value],
+        day: Option<&BusinessDayContext>,
+    ) -> Result<bool, String>
     where
         F: FnMut(&str) -> Option<Value> + Copy,
     {
         match self {
             Expr::True => Ok(true),
             Expr::Compare { column, op, value } => {
-                let left = get(column).unwrap_or(Value::Null);
+                let left = column_value(column, &mut get, day)?;
                 let right = value.resolve(params)?;
                 let Some(ordering) = left.semantic_cmp(&right) else {
                     return Ok(false);
@@ -181,7 +283,7 @@ impl Expr {
                 })
             }
             Expr::Between { column, low, high } => {
-                let left = get(column).unwrap_or(Value::Null);
+                let left = column_value(column, &mut get, day)?;
                 let low = low.resolve(params)?;
                 let high = high.resolve(params)?;
                 Ok(matches!(
@@ -193,7 +295,7 @@ impl Expr {
                 ))
             }
             Expr::In { column, values } => {
-                let left = get(column).unwrap_or(Value::Null);
+                let left = column_value(column, &mut get, day)?;
                 for value in values {
                     if left.semantic_cmp(&value.resolve(params)?) == Some(Ordering::Equal) {
                         return Ok(true);
@@ -202,12 +304,12 @@ impl Expr {
                 Ok(false)
             }
             Expr::IsNull { column, negated } => {
-                let is_null = matches!(get(column), None | Some(Value::Null));
+                let is_null = matches!(column_value(column, &mut get, day)?, Value::Null);
                 Ok(if *negated { !is_null } else { is_null })
             }
             Expr::And(items) => {
                 for item in items {
-                    if !item.evaluate(get, params)? {
+                    if !item.evaluate(get, params, day)? {
                         return Ok(false);
                     }
                 }
@@ -215,11 +317,47 @@ impl Expr {
             }
             Expr::Or(items) => {
                 for item in items {
-                    if item.evaluate(get, params)? {
+                    if item.evaluate(get, params, day)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
+            }
+        }
+    }
+}
+
+fn literal_uses_current_day(value: &Literal) -> bool {
+    matches!(value, Literal::CurrentBusinessDay)
+}
+
+fn resolve_literal(value: &mut Literal, date: &str) {
+    if matches!(value, Literal::CurrentBusinessDay) {
+        *value = Literal::Value(Value::Text(date.to_string()));
+    }
+}
+
+fn column_value<F>(
+    column: &ColumnRef,
+    get: &mut F,
+    day: Option<&BusinessDayContext>,
+) -> Result<Value, String>
+where
+    F: FnMut(&str) -> Option<Value>,
+{
+    match column {
+        ColumnRef::Column(name) => Ok(get(name).unwrap_or(Value::Null)),
+        ColumnRef::BusinessDay(name) => {
+            let Some(context) = day else {
+                return Err(format!(
+                    "business_day({name}) needs a session day context"
+                ));
+            };
+            match get(name) {
+                Some(Value::Int(epoch_seconds)) => {
+                    Ok(Value::Text(context.business_day_date(epoch_seconds)))
+                }
+                _ => Ok(Value::Null),
             }
         }
     }
@@ -261,5 +399,17 @@ impl Query {
                     .collect(),
             )
         }
+    }
+
+    /// True when the query's result depends on the session business-day
+    /// interpretation (timezone, calendar version, and the captured clock).
+    pub fn uses_business_day(&self) -> bool {
+        self.predicate.uses_business_day()
+    }
+
+    /// Bind every `current_business_day` literal to the date captured by the
+    /// read view this query runs under.
+    pub fn resolve_current_business_day(&mut self, date: &str) {
+        self.predicate.resolve_current_business_day(date);
     }
 }
