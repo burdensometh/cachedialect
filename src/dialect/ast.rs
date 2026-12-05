@@ -9,6 +9,30 @@ pub enum Value {
     Text(String),
 }
 
+/// The semantic type of a column as far as condition canonicalization cares.
+/// The engine maps its column types onto these tags when building cache keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypeTag {
+    Bool,
+    Int,
+    Text,
+}
+
+/// Narrows a text value to an integer when the text is a strict decimal
+/// integer that fits `i64`: an optional `+`/`-` sign followed by ASCII
+/// digits, nothing else. Overflow, whitespace, and any other decoration keep
+/// the value textual so it never aliases an integer condition.
+pub fn narrow_text_to_int(text: &str) -> Option<i64> {
+    let digits = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
 impl Value {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -42,6 +66,12 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            // An integer column value compared with text narrows the text to
+            // an integer when that is safe; overflow or unparseable text has
+            // no integer meaning and matches nothing. The reverse direction
+            // (text value, integer literal) is *not* narrowed: text ordering
+            // follows the column's collation and stays a separate condition.
+            (Value::Int(a), Value::Text(text)) => narrow_text_to_int(text).map(|b| a.cmp(&b)),
             _ => None,
         }
     }
@@ -77,10 +107,49 @@ impl Display for Value {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastTarget {
+    Int,
+    Text,
+}
+
+impl CastTarget {
+    pub fn name(self) -> &'static str {
+        match self {
+            CastTarget::Int => "int",
+            CastTarget::Text => "text",
+        }
+    }
+}
+
+/// Applies an explicit cast. Casts are strict: a failed cast (unparseable or
+/// overflowing text to int, bool to int) is a binding error, never a silent
+/// fallback to some other comparison semantics.
+pub fn cast_value(value: &Value, target: CastTarget) -> Result<Value, String> {
+    match target {
+        CastTarget::Int => match value {
+            Value::Int(_) | Value::Null => Ok(value.clone()),
+            Value::Text(text) => narrow_text_to_int(text)
+                .map(Value::Int)
+                .ok_or_else(|| format!("cannot cast text {text:?} to int")),
+            other => Err(format!("cannot cast {} to int", other.kind())),
+        },
+        CastTarget::Text => match value {
+            Value::Text(_) | Value::Null => Ok(value.clone()),
+            Value::Int(v) => Ok(Value::Text(v.to_string())),
+            Value::Bool(v) => Ok(Value::Text(v.to_string())),
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Literal {
     Value(Value),
     Parameter(usize),
+    Cast {
+        inner: Box<Literal>,
+        target: CastTarget,
+    },
 }
 
 impl Literal {
@@ -91,6 +160,10 @@ impl Literal {
                 .get(index.saturating_sub(1))
                 .cloned()
                 .ok_or_else(|| format!("missing parameter ${index}")),
+            Literal::Cast { inner, target } => {
+                let value = inner.resolve(params)?;
+                cast_value(&value, *target)
+            }
         }
     }
 }
@@ -261,5 +334,73 @@ impl Query {
                     .collect(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrows_only_strict_decimal_text() {
+        assert_eq!(narrow_text_to_int("18"), Some(18));
+        assert_eq!(narrow_text_to_int("-18"), Some(-18));
+        assert_eq!(narrow_text_to_int("+18"), Some(18));
+        assert_eq!(narrow_text_to_int("007"), Some(7));
+        assert_eq!(narrow_text_to_int("9223372036854775807"), Some(i64::MAX));
+        // Overflow, junk, and decoration stay textual.
+        assert_eq!(narrow_text_to_int("9223372036854775808"), None);
+        assert_eq!(narrow_text_to_int("-9223372036854775809"), None);
+        assert_eq!(narrow_text_to_int("abc"), None);
+        assert_eq!(narrow_text_to_int("18 "), None);
+        assert_eq!(narrow_text_to_int(" 18"), None);
+        assert_eq!(narrow_text_to_int(""), None);
+        assert_eq!(narrow_text_to_int("-"), None);
+        assert_eq!(narrow_text_to_int("1.5"), None);
+        assert_eq!(narrow_text_to_int("0x12"), None);
+    }
+
+    #[test]
+    fn int_text_comparison_narrows_but_text_collation_stays_separate() {
+        assert_eq!(
+            Value::Int(18).semantic_cmp(&Value::Text("18".into())),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            Value::Int(2).semantic_cmp(&Value::Text("18".into())),
+            Some(Ordering::Less)
+        );
+        // Unparseable or overflowing text has no integer meaning.
+        assert_eq!(
+            Value::Int(18).semantic_cmp(&Value::Text("abc".into())),
+            None
+        );
+        assert_eq!(
+            Value::Int(18).semantic_cmp(&Value::Text("99999999999999999999".into())),
+            None
+        );
+        // The reverse direction is not narrowed: text ordering is a
+        // different condition with its own collation.
+        assert_eq!(Value::Text("18".into()).semantic_cmp(&Value::Int(18)), None);
+        assert_eq!(
+            Value::Text("2".into()).semantic_cmp(&Value::Text("18".into())),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn explicit_casts_are_strict() {
+        assert_eq!(
+            cast_value(&Value::Text("18".into()), CastTarget::Int),
+            Ok(Value::Int(18))
+        );
+        assert_eq!(
+            cast_value(&Value::Int(18), CastTarget::Text),
+            Ok(Value::Text("18".into()))
+        );
+        assert_eq!(cast_value(&Value::Null, CastTarget::Int), Ok(Value::Null));
+        assert!(cast_value(&Value::Text("abc".into()), CastTarget::Int).is_err());
+        assert!(cast_value(&Value::Text("99999999999999999999".into()), CastTarget::Int).is_err());
+        assert!(cast_value(&Value::Bool(true), CastTarget::Int).is_err());
     }
 }

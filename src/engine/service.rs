@@ -1,10 +1,10 @@
-use super::{execute, Column, Database, DatabaseError, Row, WriteOp};
+use super::{execute, Column, ColumnType, Database, DatabaseError, Row, WriteOp};
 use crate::cache::{
     CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
 };
 use crate::changefeed::{ApplyReport, Consumer, ConsumerError};
 use crate::dependency::analyze_query;
-use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, Value};
+use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, TypeTag, Value};
 use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,9 +177,27 @@ impl CacheDialect {
         view: ReadView,
     ) -> Result<QueryOutcome, ServiceError> {
         let query = parse_query(sql)?;
-        let key = CacheKey {
-            fingerprint: fingerprint(&query),
-            bound: bound_key(&query, params).map_err(ServiceError::Binding)?,
+        let key = {
+            // Column-directed canonicalization: bound values are keyed by
+            // the compared column's type, so a safely narrowable text
+            // spelling of an integer condition shares the integer's cache
+            // entry while other collations keep their own keys. An unknown
+            // table or column disables narrowing; the executor then reports
+            // the error before anything can be published.
+            let typing = |column: &str| {
+                self.database
+                    .table(&query.table)
+                    .and_then(|table| table.columns.get(column))
+                    .map(|column| match column.kind {
+                        ColumnType::Bool => TypeTag::Bool,
+                        ColumnType::Int => TypeTag::Int,
+                        ColumnType::Text => TypeTag::Text,
+                    })
+            };
+            CacheKey {
+                fingerprint: fingerprint(&query),
+                bound: bound_key(&query, params, &typing).map_err(ServiceError::Binding)?,
+            }
         };
         if mode != CacheMode::Bypass {
             match self.cache.lookup(&key, view) {

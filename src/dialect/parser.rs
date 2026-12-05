@@ -1,4 +1,4 @@
-use super::ast::{CmpOp, Expr, Literal, OrderTerm, Query, SelectItem, Value};
+use super::ast::{CastTarget, CmpOp, Expr, Literal, OrderTerm, Query, SelectItem, Value};
 use super::lexer::{lex, LexError, Token};
 use std::fmt::{Display, Formatter};
 
@@ -202,6 +202,22 @@ impl Parser {
     }
 
     fn literal(&mut self) -> Result<Literal, ParseError> {
+        if self.peek_word("cast") {
+            self.pos += 1;
+            self.expect(Token::LParen, "CAST expects (")?;
+            let inner = self.literal()?;
+            self.word("as")?;
+            let target = match self.next() {
+                Some(Token::Word(word)) if word == "int" || word == "integer" => CastTarget::Int,
+                Some(Token::Word(word)) if word == "text" => CastTarget::Text,
+                _ => return self.err("CAST expects INT or TEXT"),
+            };
+            self.expect(Token::RParen, "CAST expects )")?;
+            return Ok(Literal::Cast {
+                inner: Box::new(inner),
+                target,
+            });
+        }
         match self.next() {
             Some(Token::Number(v)) => Ok(Literal::Value(Value::Int(v))),
             Some(Token::Text(v)) => Ok(Literal::Value(Value::Text(v))),
@@ -282,4 +298,56 @@ fn is_keyword(value: &str) -> bool {
             | "asc"
             | "desc"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_explicit_casts_in_value_positions() {
+        let query = parse_query("select id from users where age >= cast('18' as int)").unwrap();
+        match query.predicate {
+            Expr::Compare {
+                value: Literal::Cast { target, .. },
+                ..
+            } => assert_eq!(target, CastTarget::Int),
+            other => panic!("expected cast comparison, got {other:?}"),
+        }
+        let query = parse_query(
+            "select id from users where age between cast($1 as integer) and 30 and name = cast(18 as text)",
+        )
+        .unwrap();
+        let mut casts = 0;
+        fn count_casts(expr: &Expr, casts: &mut usize) {
+            match expr {
+                Expr::Compare { value, .. } => {
+                    if matches!(value, Literal::Cast { .. }) {
+                        *casts += 1;
+                    }
+                }
+                Expr::Between { low, .. } => {
+                    if matches!(low, Literal::Cast { .. }) {
+                        *casts += 1;
+                    }
+                }
+                Expr::And(items) | Expr::Or(items) => {
+                    for item in items {
+                        count_casts(item, casts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        count_casts(&query.predicate, &mut casts);
+        assert_eq!(casts, 2);
+    }
+
+    #[test]
+    fn rejects_malformed_casts() {
+        assert!(parse_query("select id from users where age >= cast('18' as bool)").is_err());
+        assert!(parse_query("select id from users where age >= cast('18')").is_err());
+        assert!(parse_query("select id from users where age >= cast '18' as int").is_err());
+        assert!(parse_query("select id from users where age >= cast('18' as int").is_err());
+    }
 }
