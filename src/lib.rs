@@ -11,4 +11,8 @@ pub mod dialect;
 pub mod engine;
 pub mod oracle;
 
+pub use changefeed::{
+    enrich_key_only_deletes, DeleteEnrichment, KeyDeleteEvent, KeyDeleteEvidence,
+    KeyDeleteResolution,
+};
 pub use engine::{CacheDialect, CacheMode, QueryOutcome, ServiceError};

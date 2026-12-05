@@ -96,3 +96,55 @@ impl WriteOp {
         }
     }
 }
+
+/// Why a key-only delete could (or could not) be backfilled from the
+/// versioned table snapshot at the deleting transaction's old-read version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyDeleteSnapshotStatus {
+    /// The exact live row visible at the pinned old-read generation was found.
+    ExactOldVersion { resolved_generation: u64 },
+    /// No retained version is at or before the old-read pin; history was
+    /// reclaimed (or the event predates every retained version).
+    SnapshotReclaimed,
+    /// The key has no version chain at all in this table.
+    UnknownKey,
+    /// The version visible at the old-read pin is a delete tombstone, so the
+    /// key was already absent when the deleting transaction read the table.
+    TombstoneAtRead { resolved_generation: u64 },
+    /// The same primary key names more than one live incarnation (a deletion
+    /// followed by a re-insert); key identity alone is ambiguous.
+    KeyReused { resolved_generation: u64 },
+    /// The row selected at the pin carries a primary-key value whose encoding
+    /// does not match the event key.
+    KeyIdentityMismatch { resolved_generation: u64 },
+}
+
+/// Result of resolving a key-only delete against the pre-commit table snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyDeleteSnapshot {
+    pub table: String,
+    /// Canonical encoded primary key (`Value::encode`).
+    pub key: String,
+    /// Generation stamped on the delete transaction's commit batch.
+    pub commit_generation: u64,
+    /// The version at which the deleting transaction read the table.
+    pub old_read_generation: u64,
+    pub status: KeyDeleteSnapshotStatus,
+    /// The old row image when [`KeyDeleteSnapshotStatus::ExactOldVersion`].
+    pub old: Option<Row>,
+}
+
+impl KeyDeleteSnapshot {
+    /// The version-correct old image, or `None` when conservative handling is
+    /// required (reclaimed snapshot, reused key, tombstone, identity mismatch).
+    pub fn trustworthy_old_image(&self) -> Option<&Row> {
+        match self.status {
+            KeyDeleteSnapshotStatus::ExactOldVersion { .. } => self.old.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn conservative_fallback(&self) -> bool {
+        self.trustworthy_old_image().is_none()
+    }
+}

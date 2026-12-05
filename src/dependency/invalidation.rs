@@ -90,6 +90,38 @@ pub fn classify_change(
     ChangeImpact::OutsidePredicate
 }
 
+/// Classify a delete that carries only the encoded primary key (`key`, in the
+/// same encoding as [`crate::dialect::Value::encode`]) using the query's
+/// saved evidence.
+///
+/// This is the saved-evidence counterpart to snapshot backfill:
+/// - If the key is one of the entry's `observed_keys`, the cached result
+///   contains that row identity, so the delete necessarily affects it.
+/// - Otherwise the saved evidence cannot reconstruct the deleted row's
+///   predicate/frontier values; the caller must invalidate conservatively
+///   rather than risk a stale result.
+///
+/// A version-pinned snapshot old image should be preferred over this helper
+/// whenever the snapshot history is still available.
+pub fn classify_key_only_delete(evidence: &QueryEvidence, table: &str, key: &str) -> ChangeImpact {
+    if evidence.table != table {
+        return ChangeImpact::UnrelatedTable;
+    }
+    if !evidence.reusable_semantically() {
+        return ChangeImpact::Conservative {
+            reason: "legacy or incomplete dependency evidence",
+        };
+    }
+    if evidence.observed_keys.contains(key) {
+        return ChangeImpact::Invalidates {
+            reason: "deleted primary key is an observed identity in saved evidence",
+        };
+    }
+    ChangeImpact::Conservative {
+        reason: "key-only delete has no version-pinned old image and saved evidence cannot prove non-impact",
+    }
+}
+
 fn can_precede_frontier(row: &RowImage, frontier: &super::TopKFrontier) -> bool {
     for (index, term) in frontier.terms.iter().enumerate() {
         let value = row.get(&term.column).cloned().unwrap_or(Value::Null);
@@ -145,6 +177,21 @@ mod tests {
                 &BTreeSet::from(["note".into()])
             ),
             ChangeImpact::UnreadColumns
+        );
+    }
+
+    #[test]
+    fn key_only_delete_uses_saved_observed_keys_and_falls_back_conservative() {
+        let q = parse_query("select id from users where age between 18 and 30").unwrap();
+        let evidence = analyze_query(&q, &[], &[row(1, 20, "a")], "id").unwrap();
+        assert!(classify_key_only_delete(&evidence, "users", "i:1").invalidates());
+        assert!(matches!(
+            classify_key_only_delete(&evidence, "users", "i:2"),
+            ChangeImpact::Conservative { .. }
+        ));
+        assert_eq!(
+            classify_key_only_delete(&evidence, "other", "i:1"),
+            ChangeImpact::UnrelatedTable
         );
     }
 }

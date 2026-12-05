@@ -43,6 +43,20 @@ impl RowChange {
         }
     }
 
+    /// A delete from a change source that supplies only the primary key.
+    /// The missing old image is backfilled from the transaction's old-read
+    /// table snapshot before cache classification.
+    pub fn delete_key(table: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            key: key.into(),
+            kind: ChangeKind::Delete,
+            old: None,
+            new: None,
+            changed_columns: BTreeSet::new(),
+        }
+    }
+
     pub fn update(
         table: impl Into<String>,
         key: impl Into<String>,

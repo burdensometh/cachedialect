@@ -28,6 +28,33 @@ impl Value {
         }
     }
 
+    /// Decode the canonical key encoding produced by [`Value::encode`].
+    /// Returns `None` for encodings that are not valid canonical values.
+    pub fn decode(encoded: &str) -> Option<Value> {
+        if encoded == "n:" {
+            return Some(Value::Null);
+        }
+        if let Some(rest) = encoded.strip_prefix("b:") {
+            return match rest {
+                "1" => Some(Value::Bool(true)),
+                "0" => Some(Value::Bool(false)),
+                _ => None,
+            };
+        }
+        if let Some(rest) = encoded.strip_prefix("i:") {
+            return rest.parse::<i64>().ok().map(Value::Int);
+        }
+        if let Some(rest) = encoded.strip_prefix("s:") {
+            let (length, text) = rest.split_once(':')?;
+            let length = length.parse::<usize>().ok()?;
+            if text.as_bytes().len() != length {
+                return None;
+            }
+            return Some(Value::Text(text.to_string()));
+        }
+        None
+    }
+
     pub fn truthy(&self) -> Option<bool> {
         match self {
             Value::Bool(v) => Some(*v),

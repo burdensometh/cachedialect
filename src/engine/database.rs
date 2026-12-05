@@ -1,4 +1,6 @@
-use super::model::{Column, Row, RowVersion, Table, WriteOp};
+use super::model::{
+    Column, KeyDeleteSnapshot, KeyDeleteSnapshotStatus, Row, RowVersion, Table, WriteOp,
+};
 use crate::changefeed::{RowChange, TransactionBatch};
 use crate::dialect::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,6 +177,115 @@ impl Database {
             }
         }
         removed
+    }
+
+    /// Resolve the old row image of a change-source delete that only carries a
+    /// primary key.
+    ///
+    /// The backfill is pinned to the deleting transaction's old-read version:
+    /// when `old_read_generation` is `None` the commit batch stamps
+    /// `commit_generation` (the post-commit generation produced by
+    /// [`Database::apply`]), so the old-read pin is `commit_generation - 1`.
+    ///
+    /// The resolver never guesses across incarnations: a reclaimed history, a
+    /// missing key, a tombstone at the pin, or a reused primary key produces a
+    /// non-`ExactOldVersion` snapshot so the caller can invalidate
+    /// conservatively. When the strict pin has no retained version (some feed
+    /// sources stamp the old-read generation directly), a single fallback
+    /// lookup at `commit_generation` is accepted only if it selects a live row
+    /// with a matching primary key and no reuse marker.
+    pub fn resolve_key_delete(
+        &self,
+        table: &str,
+        key: &str,
+        commit_generation: u64,
+        old_read_generation: Option<u64>,
+    ) -> Result<KeyDeleteSnapshot, DatabaseError> {
+        let table_name = table.to_ascii_lowercase();
+        let canonical = Value::decode(key)
+            .map(|value| value.encode())
+            .unwrap_or_else(|| key.to_string());
+        let Some(schema) = self.tables.get(&table_name) else {
+            return Err(DatabaseError::UnknownTable(table_name));
+        };
+        let pin = old_read_generation.unwrap_or_else(|| commit_generation.saturating_sub(1));
+        let snapshot = self.resolve_at(schema, &canonical, commit_generation, pin);
+        if old_read_generation.is_none()
+            && snapshot.status == KeyDeleteSnapshotStatus::SnapshotReclaimed
+        {
+            // Compaction or a source that stamps the read generation itself:
+            // try the commit generation as the pin before giving up.
+            Ok(self.resolve_at(schema, &canonical, commit_generation, commit_generation))
+        } else {
+            Ok(snapshot)
+        }
+    }
+
+    fn resolve_at(
+        &self,
+        schema: &Table,
+        canonical_key: &str,
+        commit_generation: u64,
+        pin: u64,
+    ) -> KeyDeleteSnapshot {
+        let base = KeyDeleteSnapshot {
+            table: schema.name.clone(),
+            key: canonical_key.to_string(),
+            commit_generation,
+            old_read_generation: pin,
+            status: KeyDeleteSnapshotStatus::UnknownKey,
+            old: None,
+        };
+        let Some(chain) = schema.versions.get(canonical_key) else {
+            return base;
+        };
+        let Some(index) = chain.iter().rposition(|version| version.generation <= pin) else {
+            return KeyDeleteSnapshot {
+                status: KeyDeleteSnapshotStatus::SnapshotReclaimed,
+                ..base
+            };
+        };
+        let selected = &chain[index];
+        match &selected.value {
+            None => KeyDeleteSnapshot {
+                status: KeyDeleteSnapshotStatus::TombstoneAtRead {
+                    resolved_generation: selected.generation,
+                },
+                ..base
+            },
+            Some(row) => {
+                let pk_matches = row
+                    .get(&schema.primary_key)
+                    .map(|value| value.encode() == canonical_key)
+                    .unwrap_or(false);
+                if !pk_matches {
+                    return KeyDeleteSnapshot {
+                        status: KeyDeleteSnapshotStatus::KeyIdentityMismatch {
+                            resolved_generation: selected.generation,
+                        },
+                        ..base
+                    };
+                }
+                // A tombstone earlier in the retained prefix means this live
+                // incarnation reuses a primary key that was deleted before.
+                let reused = chain[..index].iter().any(|version| version.value.is_none());
+                if reused {
+                    return KeyDeleteSnapshot {
+                        status: KeyDeleteSnapshotStatus::KeyReused {
+                            resolved_generation: selected.generation,
+                        },
+                        ..base
+                    };
+                }
+                KeyDeleteSnapshot {
+                    status: KeyDeleteSnapshotStatus::ExactOldVersion {
+                        resolved_generation: selected.generation,
+                    },
+                    old: Some(row.clone()),
+                    ..base
+                }
+            }
+        }
     }
 }
 
