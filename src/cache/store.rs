@@ -1,6 +1,8 @@
 use super::entry::{CacheEntry, CacheKey, CacheReceipt, CachedRows};
+use super::manifest::{group_cache_key, AggregateManifest, AggregateTemplate};
 use super::view::ReadView;
 use crate::dependency::{classify_change, ChangeImpact, QueryEvidence, RowImage};
+use crate::dialect::{compare_values, encode_values, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
@@ -55,6 +57,23 @@ pub enum CacheLookup {
     Unsafe,
 }
 
+/// Outcome of looking up an aggregate query, whose result is composed of one
+/// entry per group plus a manifest of the groups that exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AggregateLookup {
+    /// Every group had a valid entry; rows are sorted by group key.
+    Hit {
+        rows: Vec<RowImage>,
+    },
+    /// The manifest exists but these groups have no valid entry.
+    Miss {
+        missing_groups: Vec<Vec<Value>>,
+    },
+    /// No manifest exists for the query.
+    Cold,
+    Unsafe,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
@@ -72,6 +91,7 @@ pub struct CacheStats {
 #[derive(Clone, Debug)]
 pub struct CacheStore {
     entries: BTreeMap<CacheKey, Vec<CacheEntry>>,
+    manifests: BTreeMap<CacheKey, AggregateManifest>,
     next_id: u64,
     generation: u64,
     feed_watermark: u64,
@@ -90,6 +110,7 @@ impl CacheStore {
     pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            manifests: BTreeMap::new(),
             next_id: 1,
             generation: 0,
             feed_watermark: 0,
@@ -197,6 +218,128 @@ impl CacheStore {
         })
     }
 
+    /// Looks up an aggregate query group by group. A full hit requires every
+    /// group in the manifest (at the view's generation) to have a valid
+    /// entry, so a reader never mixes an invalidated group with fresh ones.
+    pub fn lookup_aggregate(&mut self, key: &CacheKey, view: ReadView) -> AggregateLookup {
+        if !self.feed_safe || view.feed_watermark > self.feed_watermark {
+            self.stats.unsafe_bypasses += 1;
+            return AggregateLookup::Unsafe;
+        }
+        let groups = self
+            .manifests
+            .get(key)
+            .and_then(|manifest| manifest.groups_at(view.generation));
+        let Some(groups) = groups else {
+            self.stats.misses += 1;
+            return AggregateLookup::Cold;
+        };
+        let mut rows = Vec::new();
+        let mut missing = Vec::new();
+        for (encoded, values) in groups {
+            let group_key = group_cache_key(key, encoded);
+            let found = self.entries.get(&group_key).and_then(|entries| {
+                entries.iter().rev().find(|entry| {
+                    entry.visible_in(view.generation) && entry.evidence.reusable_semantically()
+                })
+            });
+            match found.and_then(|entry| entry.rows.first()) {
+                Some(row) => rows.push((values.clone(), row.clone())),
+                None => missing.push(values.clone()),
+            }
+        }
+        if missing.is_empty() {
+            self.stats.hits += 1;
+            rows.sort_by(|a, b| compare_values(&a.0, &b.0));
+            AggregateLookup::Hit {
+                rows: rows.into_iter().map(|(_, row)| row).collect(),
+            }
+        } else {
+            self.stats.misses += 1;
+            AggregateLookup::Miss {
+                missing_groups: missing,
+            }
+        }
+    }
+
+    /// Publishes the outcome of a full aggregate execution. The manifest is
+    /// synced to the executed group set first, then the missing group entries
+    /// are stored; a crash between the two leaves a miss that the next query
+    /// recomputes, never a false hit. Groups absent from `executed_groups`
+    /// stop being visible from this generation on, so empty groups disappear.
+    pub fn publish_aggregate(
+        &mut self,
+        key: CacheKey,
+        template: AggregateTemplate,
+        executed_groups: Vec<Vec<Value>>,
+        entries: Vec<(Vec<Value>, RowImage, QueryEvidence)>,
+        view: ReadView,
+    ) -> Result<Option<CacheReceipt>, CacheError> {
+        if self.fault == FaultPoint::BeforePublish {
+            return Err(CacheError::Injected("before-publish"));
+        }
+        if view.generation != self.generation {
+            self.stats.rejected_publishes += 1;
+            return Err(CacheError::LatePublisher {
+                snapshot: view.generation,
+                current: self.generation,
+            });
+        }
+        if !self.feed_safe {
+            self.stats.rejected_publishes += 1;
+            return Err(CacheError::UnsafeFeed {
+                expected: self.feed_watermark + 1,
+                observed: self.feed_watermark,
+            });
+        }
+        let groups = executed_groups
+            .into_iter()
+            .map(|values| (encode_values(&values), values))
+            .collect::<BTreeMap<_, _>>();
+        match self.manifests.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().sync_groups(groups, view.generation);
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(AggregateManifest::new(template, view.generation, groups));
+            }
+        }
+        let mut first_receipt = None;
+        for (values, row, evidence) in entries {
+            let group_key = group_cache_key(&key, &encode_values(&values));
+            let id = self.next_id;
+            self.next_id += 1;
+            let entry = CacheEntry {
+                id,
+                key: group_key.clone(),
+                rows: Arc::new(vec![row]),
+                evidence,
+                snapshot_generation: view.generation,
+                published_generation: self.generation,
+                feed_watermark: self.feed_watermark,
+                invalidated_generation: None,
+                invalidation_reason: None,
+            };
+            self.entries
+                .entry(group_key.clone())
+                .or_default()
+                .push(entry);
+            self.stats.publishes += 1;
+            if first_receipt.is_none() {
+                first_receipt = Some(CacheReceipt {
+                    entry_id: id,
+                    key_hash: group_key.fingerprint.hash,
+                    generation: self.generation,
+                    feed_watermark: self.feed_watermark,
+                });
+            }
+        }
+        if self.fault == FaultPoint::AfterPublish {
+            return Err(CacheError::Injected("after-publish"));
+        }
+        Ok(first_receipt)
+    }
+
     pub fn apply_change(
         &mut self,
         table: &str,
@@ -231,6 +374,30 @@ impl CacheStore {
             }
             decisions.push((entry.id, impact));
         }
+        // A row that starts matching an aggregate query can introduce a group
+        // the manifest has never seen (or one that was retired as empty). The
+        // group is recorded here so the next reader knows to look for it;
+        // groups whose last row left are retired lazily at publish time.
+        if let Some(new_row) = new {
+            for manifest in self.manifests.values_mut() {
+                if manifest.table != table {
+                    continue;
+                }
+                let matches = manifest
+                    .predicate
+                    .evaluate(|c| new_row.get(c).cloned(), &manifest.params)
+                    .unwrap_or(false);
+                if !matches {
+                    continue;
+                }
+                let values = manifest
+                    .group_columns
+                    .iter()
+                    .map(|c| new_row.get(c).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>();
+                manifest.add_group(values, generation);
+            }
+        }
         if self.fault == FaultPoint::AfterInvalidation {
             return Err(CacheError::Injected("after-invalidation"));
         }
@@ -251,6 +418,7 @@ impl CacheStore {
         self.generation = self.generation.max(database_generation);
         self.feed_watermark = feed_sequence;
         self.feed_safe = true;
+        self.manifests.clear();
         for entry in self.entries.values_mut().flat_map(|v| v.iter_mut()) {
             if entry.invalidated_generation.is_none() {
                 entry.invalidated_generation = Some(database_generation);
@@ -296,6 +464,9 @@ impl CacheStore {
             removed += before - versions.len();
             !versions.is_empty()
         });
+        for manifest in self.manifests.values_mut() {
+            manifest.prune_before(oldest_view);
+        }
         removed
     }
 }

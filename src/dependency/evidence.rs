@@ -39,6 +39,15 @@ pub struct TopKFrontier {
     pub limit: usize,
 }
 
+/// Evidence attached to a cached aggregate group entry. The entry holds the
+/// aggregates for exactly one group key; a change invalidates it only when a
+/// row enters, leaves, or changes inside that group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregateGroupEvidence {
+    pub group_columns: Vec<String>,
+    pub group_values: Vec<Value>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryEvidence {
     pub version: u8,
@@ -51,6 +60,7 @@ pub struct QueryEvidence {
     pub frontier: Option<TopKFrontier>,
     pub result_rows: usize,
     pub complete_for_predicate: bool,
+    pub aggregate: Option<AggregateGroupEvidence>,
 }
 
 impl QueryEvidence {
@@ -72,6 +82,7 @@ impl QueryEvidence {
             frontier: None,
             result_rows: 0,
             complete_for_predicate: false,
+            aggregate: None,
         }
     }
 

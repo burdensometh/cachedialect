@@ -1,4 +1,4 @@
-use super::QueryEvidence;
+use super::{AggregateGroupEvidence, QueryEvidence};
 use crate::dialect::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +36,9 @@ pub fn classify_change(
         return ChangeImpact::Conservative {
             reason: "legacy or incomplete dependency evidence",
         };
+    }
+    if let Some(aggregate) = &evidence.aggregate {
+        return classify_aggregate(evidence, aggregate, old, new, changed_columns);
     }
     if old.is_some() && new.is_some() && !evidence.reads.any_changed(changed_columns.iter()) {
         return ChangeImpact::UnreadColumns;
@@ -88,6 +91,53 @@ pub fn classify_change(
         }
     }
     ChangeImpact::OutsidePredicate
+}
+
+/// A cached aggregate group is affected only by rows that belong to it. The
+/// old and new row images are checked independently, so a row that moves to
+/// another group invalidates both the group it left and the group it joined,
+/// while groups the row never touched keep their entries.
+fn classify_aggregate(
+    evidence: &QueryEvidence,
+    aggregate: &AggregateGroupEvidence,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+    changed_columns: &BTreeSet<String>,
+) -> ChangeImpact {
+    if old.is_some() && new.is_some() && !evidence.reads.any_changed(changed_columns.iter()) {
+        return ChangeImpact::UnreadColumns;
+    }
+    if old.is_none() && new.is_none() {
+        return ChangeImpact::Conservative {
+            reason: "change has no row image",
+        };
+    }
+    let member = |row: &RowImage| -> bool {
+        let matches = evidence
+            .predicate
+            .evaluate(|c| row.get(c).cloned(), &evidence.params)
+            .unwrap_or(false);
+        matches
+            && aggregate
+                .group_columns
+                .iter()
+                .zip(aggregate.group_values.iter())
+                .all(|(column, value)| row.get(column).cloned().unwrap_or(Value::Null) == *value)
+    };
+    let old_in = old.map(member).unwrap_or(false);
+    let new_in = new.map(member).unwrap_or(false);
+    match (old_in, new_in) {
+        (true, true) => ChangeImpact::Invalidates {
+            reason: "a row in the aggregate group changed a read column",
+        },
+        (true, false) => ChangeImpact::Invalidates {
+            reason: "a row left the aggregate group",
+        },
+        (false, true) => ChangeImpact::Invalidates {
+            reason: "a row entered the aggregate group",
+        },
+        (false, false) => ChangeImpact::OutsidePredicate,
+    }
 }
 
 fn can_precede_frontier(row: &RowImage, frontier: &super::TopKFrontier) -> bool {

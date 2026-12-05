@@ -16,6 +16,9 @@ pub fn fingerprint(query: &Query) -> Fingerprint {
         .map(|item| match item {
             SelectItem::All => "*".to_string(),
             SelectItem::Column(c) => c.clone(),
+            SelectItem::Count => "count(*)".to_string(),
+            SelectItem::CountColumn(c) => format!("count({c})"),
+            SelectItem::Sum(c) => format!("sum({c})"),
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -25,8 +28,13 @@ pub fn fingerprint(query: &Query) -> Fingerprint {
         .map(|v| format!("{}:{}", v.column, if v.descending { "d" } else { "a" }))
         .collect::<Vec<_>>()
         .join(",");
+    let group = if query.is_aggregate() {
+        format!("|group:{}", query.group_by.join(","))
+    } else {
+        String::new()
+    };
     let canonical = format!(
-        "select:{projection}|from:{}|where:{}|order:{order}|limit:{}",
+        "select:{projection}|from:{}|where:{}|order:{order}|limit:{}{group}",
         query.table,
         expr_key(&query.predicate, false),
         query

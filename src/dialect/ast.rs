@@ -229,6 +229,29 @@ impl Expr {
 pub enum SelectItem {
     All,
     Column(String),
+    Count,
+    CountColumn(String),
+    Sum(String),
+}
+
+impl SelectItem {
+    pub fn is_aggregate(&self) -> bool {
+        matches!(
+            self,
+            SelectItem::Count | SelectItem::CountColumn(_) | SelectItem::Sum(_)
+        )
+    }
+
+    /// Name of the output column produced by this projection item.
+    pub fn output_column(&self) -> Option<String> {
+        match self {
+            SelectItem::All => None,
+            SelectItem::Column(c) => Some(c.clone()),
+            SelectItem::Count => Some("count".into()),
+            SelectItem::CountColumn(c) => Some(format!("count_{c}")),
+            SelectItem::Sum(c) => Some(format!("sum_{c}")),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,11 +265,16 @@ pub struct Query {
     pub table: String,
     pub projection: Vec<SelectItem>,
     pub predicate: Expr,
+    pub group_by: Vec<String>,
     pub order_by: Vec<OrderTerm>,
     pub limit: Option<usize>,
 }
 
 impl Query {
+    pub fn is_aggregate(&self) -> bool {
+        !self.group_by.is_empty() || self.projection.iter().any(SelectItem::is_aggregate)
+    }
+
     pub fn projected_columns(&self) -> Option<Vec<String>> {
         if self.projection.iter().any(|v| matches!(v, SelectItem::All)) {
             None
@@ -256,10 +284,32 @@ impl Query {
                     .iter()
                     .filter_map(|v| match v {
                         SelectItem::Column(c) => Some(c.clone()),
-                        SelectItem::All => None,
+                        _ => None,
                     })
                     .collect(),
             )
         }
     }
+}
+
+/// Encodes a group-by key (a list of values) so each distinct key maps to a
+/// distinct string. Every `Value::encode` form is self-delimiting, so the
+/// unit separator makes the concatenation injective.
+pub fn encode_values(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(Value::encode)
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
+}
+
+/// Deterministic total order over value lists, used to sort aggregate groups.
+pub fn compare_values(left: &[Value], right: &[Value]) -> Ordering {
+    for (a, b) in left.iter().zip(right.iter()) {
+        let order = a.total_cmp(b);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
 }

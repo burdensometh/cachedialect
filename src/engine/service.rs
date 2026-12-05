@@ -1,10 +1,14 @@
-use super::{execute, Column, Database, DatabaseError, Row, WriteOp};
+use super::{execute, execute_aggregate, Column, Database, DatabaseError, Row, WriteOp};
 use crate::cache::{
-    CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
+    AggregateLookup, AggregateTemplate, CacheError, CacheKey, CacheLookup, CacheReceipt,
+    CacheStats, CacheStore, ReadView,
 };
 use crate::changefeed::{ApplyReport, Consumer, ConsumerError};
-use crate::dependency::analyze_query;
-use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, Value};
+use crate::dependency::{analyze_aggregate_group, analyze_query};
+use crate::dialect::{
+    bound_key, encode_values, fingerprint, parse_query, ParseError, Query, Value,
+};
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +181,9 @@ impl CacheDialect {
         view: ReadView,
     ) -> Result<QueryOutcome, ServiceError> {
         let query = parse_query(sql)?;
+        if query.is_aggregate() {
+            return self.query_aggregate(&query, params, mode, view);
+        }
         let key = CacheKey {
             fingerprint: fingerprint(&query),
             bound: bound_key(&query, params).map_err(ServiceError::Binding)?,
@@ -238,5 +245,108 @@ impl CacheDialect {
             self.next_sequence.saturating_sub(1),
         );
         self.consumer = Consumer::new(self.next_sequence);
+    }
+
+    /// Serves an aggregate query from per-group cache entries. A change
+    /// invalidates only the groups its rows belong to, so a hit composes the
+    /// still-valid group entries; a miss re-executes fully at the view's
+    /// generation and republishes only the missing groups, keeping every
+    /// reader on a single consistent generation.
+    fn query_aggregate(
+        &mut self,
+        query: &Query,
+        params: &[Value],
+        mode: CacheMode,
+        view: ReadView,
+    ) -> Result<QueryOutcome, ServiceError> {
+        let key = CacheKey {
+            fingerprint: fingerprint(query),
+            bound: bound_key(query, params).map_err(ServiceError::Binding)?,
+        };
+        let mut missing_groups: Option<Vec<Vec<Value>>> = None;
+        if mode != CacheMode::Bypass {
+            match self.cache.lookup_aggregate(&key, view) {
+                AggregateLookup::Hit { rows } => {
+                    return Ok(QueryOutcome {
+                        rows,
+                        cache_hit: true,
+                        cache_entry_id: None,
+                        snapshot_generation: view.generation,
+                        feed_watermark: view.feed_watermark,
+                        scanned_rows: 0,
+                        published: None,
+                        publish_rejection: None,
+                    })
+                }
+                AggregateLookup::Miss {
+                    missing_groups: groups,
+                } => {
+                    if mode == CacheMode::RequireHit {
+                        return Err(ServiceError::RequiredHitMiss);
+                    }
+                    missing_groups = Some(groups);
+                }
+                AggregateLookup::Cold => {
+                    if mode == CacheMode::RequireHit {
+                        return Err(ServiceError::RequiredHitMiss);
+                    }
+                    missing_groups = Some(Vec::new());
+                }
+                AggregateLookup::Unsafe => {
+                    if mode == CacheMode::RequireHit {
+                        return Err(ServiceError::RequiredHitMiss);
+                    }
+                }
+            }
+        }
+        let execution = execute_aggregate(&self.database, query, params, view.generation)?;
+        let mut published = None;
+        let mut publish_rejection = None;
+        if let Some(missing) = missing_groups {
+            if self.cache.feed_safe() {
+                let wanted = missing
+                    .iter()
+                    .map(|values| encode_values(values))
+                    .collect::<BTreeSet<_>>();
+                let publish_all = wanted.is_empty();
+                let mut entries = Vec::new();
+                for (values, row) in &execution.groups {
+                    let encoded = encode_values(values);
+                    if publish_all || wanted.contains(&encoded) {
+                        let evidence = analyze_aggregate_group(query, params, values)
+                            .map_err(|v| ServiceError::Binding(v.to_string()))?;
+                        entries.push((values.clone(), row.clone(), evidence));
+                    }
+                }
+                let template = AggregateTemplate {
+                    table: query.table.clone(),
+                    predicate: query.predicate.clone(),
+                    params: params.to_vec(),
+                    group_columns: query.group_by.clone(),
+                };
+                let executed_groups = execution
+                    .groups
+                    .iter()
+                    .map(|(values, _)| values.clone())
+                    .collect();
+                match self
+                    .cache
+                    .publish_aggregate(key, template, executed_groups, entries, view)
+                {
+                    Ok(receipt) => published = receipt,
+                    Err(error) => publish_rejection = Some(error.to_string()),
+                }
+            }
+        }
+        Ok(QueryOutcome {
+            rows: execution.rows(),
+            cache_hit: false,
+            cache_entry_id: None,
+            snapshot_generation: view.generation,
+            feed_watermark: view.feed_watermark,
+            scanned_rows: execution.scanned_rows,
+            published,
+            publish_rejection,
+        })
     }
 }

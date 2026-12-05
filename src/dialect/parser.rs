@@ -50,6 +50,18 @@ impl Parser {
         } else {
             Expr::True
         };
+        let group_by = if self.peek_word("group") {
+            self.pos += 1;
+            self.word("by")?;
+            let mut columns = vec![self.identifier()?];
+            while matches!(self.peek(), Some(Token::Comma)) {
+                self.pos += 1;
+                columns.push(self.identifier()?);
+            }
+            columns
+        } else {
+            Vec::new()
+        };
         let order_by = if self.peek_word("order") {
             self.pos += 1;
             self.word("by")?;
@@ -76,6 +88,7 @@ impl Parser {
             table,
             projection,
             predicate,
+            group_by,
             order_by,
             limit,
         })
@@ -88,7 +101,7 @@ impl Parser {
         }
         let mut items = Vec::new();
         loop {
-            items.push(SelectItem::Column(self.identifier()?));
+            items.push(self.projection_item()?);
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.pos += 1;
             } else {
@@ -100,6 +113,32 @@ impl Parser {
         } else {
             Ok(items)
         }
+    }
+
+    fn projection_item(&mut self) -> Result<SelectItem, ParseError> {
+        if self.aggregate_ahead("count") {
+            self.pos += 2;
+            if matches!(self.peek(), Some(Token::Star)) {
+                self.pos += 1;
+                self.expect(Token::RParen, "COUNT(*) expects )")?;
+                return Ok(SelectItem::Count);
+            }
+            let column = self.identifier()?;
+            self.expect(Token::RParen, "COUNT expects )")?;
+            return Ok(SelectItem::CountColumn(column));
+        }
+        if self.aggregate_ahead("sum") {
+            self.pos += 2;
+            let column = self.identifier()?;
+            self.expect(Token::RParen, "SUM expects )")?;
+            return Ok(SelectItem::Sum(column));
+        }
+        Ok(SelectItem::Column(self.identifier()?))
+    }
+
+    fn aggregate_ahead(&self, word: &str) -> bool {
+        matches!(self.tokens.get(self.pos), Some(Token::Word(value)) if value == word)
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
     }
 
     fn order_terms(&mut self) -> Result<Vec<OrderTerm>, ParseError> {

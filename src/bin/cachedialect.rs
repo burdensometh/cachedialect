@@ -94,6 +94,43 @@ fn demo() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     println!("range-entry cache_hit={} rows={:?}", q4.cache_hit, q4.rows);
+    service
+        .create_table(
+            "accounts",
+            "id",
+            vec![
+                Column::new("id", ColumnType::Int, false),
+                Column::new("region", ColumnType::Text, false),
+                Column::new("balance", ColumnType::Int, true),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    service
+        .transact(vec![
+            WriteOp::upsert("accounts", account(1, "east", 100)),
+            WriteOp::upsert("accounts", account(2, "east", 50)),
+            WriteOp::upsert("accounts", account(3, "west", 70)),
+        ])
+        .map_err(|e| e.to_string())?;
+    let aggregate = "select region, count(*), sum(balance) from accounts group by region";
+    let a1 = service
+        .query(aggregate, &[], CacheMode::Use)
+        .map_err(|e| e.to_string())?;
+    println!("aggregate cache_hit={} rows={:?}", a1.cache_hit, a1.rows);
+    let a2 = service
+        .query(aggregate, &[], CacheMode::Use)
+        .map_err(|e| e.to_string())?;
+    println!("aggregate cache_hit={}", a2.cache_hit);
+    service
+        .transact(vec![WriteOp::upsert("accounts", account(4, "east", 25))])
+        .map_err(|e| e.to_string())?;
+    let a3 = service
+        .query(aggregate, &[], CacheMode::Use)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "east-only change: cache_hit={} rows={:?} (west group stayed cached)",
+        a3.cache_hit, a3.rows
+    );
     let audit = audit_cache(&service);
     println!(
         "generation={} watermark={} safe={} entries={} invalidations={}",
@@ -112,5 +149,13 @@ fn user(id: i64, age: i64, name: &str, note: &str) -> Row {
         ("age".into(), Value::Int(age)),
         ("name".into(), Value::Text(name.into())),
         ("note".into(), Value::Text(note.into())),
+    ])
+}
+
+fn account(id: i64, region: &str, balance: i64) -> Row {
+    BTreeMap::from([
+        ("id".into(), Value::Int(id)),
+        ("region".into(), Value::Text(region.into())),
+        ("balance".into(), Value::Int(balance)),
     ])
 }

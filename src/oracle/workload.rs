@@ -41,6 +41,7 @@ pub fn run_workload(operations: usize) -> Result<WorkloadReport, ServiceError> {
     }
     service.transact(initial)?;
     let sql = "select id,balance from accounts where region = $1 and balance between $2 and $3 order by balance desc limit 20";
+    let aggregate_sql = "select region, count(*), sum(balance) from accounts group by region";
     let mut report = WorkloadReport {
         operations,
         ..WorkloadReport::default()
@@ -72,6 +73,12 @@ pub fn run_workload(operations: usize) -> Result<WorkloadReport, ServiceError> {
                 changed.insert("note".into(), Value::Text(format!("note-{step}")));
                 service.transact(vec![WriteOp::upsert("accounts", changed)])?;
                 report.writes += 1;
+            }
+        } else if seed % 11 == 0 {
+            let comparison = compare_query(&mut service, aggregate_sql, &[])?;
+            report.queries += 1;
+            if !comparison.identical {
+                report.mismatches += 1;
             }
         } else {
             let region = if seed & 1 == 0 { "east" } else { "west" };

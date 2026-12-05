@@ -1,4 +1,4 @@
-use super::evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
+use super::evidence::{AggregateGroupEvidence, ColumnReadSet, QueryEvidence, TopKFrontier};
 use super::interval::{Bound, Interval, IntervalSet};
 use crate::dialect::{CmpOp, Expr, Literal, Query, SelectItem, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,9 +25,12 @@ pub fn analyze_query(
     for item in &query.projection {
         match item {
             SelectItem::All => reads.all_columns = true,
-            SelectItem::Column(column) => {
+            SelectItem::Column(column)
+            | SelectItem::CountColumn(column)
+            | SelectItem::Sum(column) => {
                 reads.projected.insert(column.clone());
             }
+            SelectItem::Count => {}
         }
     }
     let mut predicate_columns = Vec::new();
@@ -71,6 +74,50 @@ pub fn analyze_query(
         frontier,
         result_rows: result_rows.len(),
         complete_for_predicate: true,
+        aggregate: None,
+    })
+}
+
+/// Builds the evidence for one cached aggregate group. The read set covers
+/// the predicate, the group-by columns, and every aggregated column, so an
+/// update that only touches other columns leaves the group entry valid.
+pub fn analyze_aggregate_group(
+    query: &Query,
+    params: &[Value],
+    group_values: &[Value],
+) -> Result<QueryEvidence, AnalysisError> {
+    let mut reads = ColumnReadSet::default();
+    for item in &query.projection {
+        match item {
+            SelectItem::All => reads.all_columns = true,
+            SelectItem::Column(column)
+            | SelectItem::CountColumn(column)
+            | SelectItem::Sum(column) => {
+                reads.projected.insert(column.clone());
+            }
+            SelectItem::Count => {}
+        }
+    }
+    reads.projected.extend(query.group_by.iter().cloned());
+    let mut predicate_columns = Vec::new();
+    query.predicate.visit_columns(&mut predicate_columns);
+    reads.predicate.extend(predicate_columns);
+    let intervals = extract_intervals(&query.predicate, params)?;
+    Ok(QueryEvidence {
+        version: 2,
+        table: query.table.clone(),
+        predicate: query.predicate.clone(),
+        params: params.to_vec(),
+        reads,
+        intervals,
+        observed_keys: BTreeSet::new(),
+        frontier: None,
+        result_rows: 1,
+        complete_for_predicate: true,
+        aggregate: Some(AggregateGroupEvidence {
+            group_columns: query.group_by.clone(),
+            group_values: group_values.to_vec(),
+        }),
     })
 }
 

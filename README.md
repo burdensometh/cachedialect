@@ -8,6 +8,12 @@ The public `CacheDialect` service supports table creation, transactional changes
 
 The parser accepts `SELECT` projections from one table with `WHERE` expressions joined by `AND` or `OR`, comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, `IN`, `IS NULL`, `ORDER BY`, and `LIMIT`. Values can be literals or positional placeholders such as `$1`. Keywords and unquoted identifiers are case-insensitive. Equivalent conjunction order and placeholder layout produce a stable semantic fingerprint; bound values remain part of the cache key.
 
+## Aggregate caching
+
+`SELECT` projections may also be `COUNT(*)`, `COUNT(column)`, or `SUM(column)` combined with a `GROUP BY` clause, as in `SELECT region, COUNT(*), SUM(balance) FROM accounts GROUP BY region`. An optional `WHERE` filters rows before grouping; `ORDER BY`, `LIMIT`, and `SELECT *` are rejected for aggregate queries, and projected plain columns must appear in `GROUP BY`. Output rows are sorted by group key, `NULL` amounts count toward `COUNT(*)` but never toward `SUM`, and a group whose amounts are all `NULL` sums to `NULL`.
+
+Each group's aggregates are cached as their own entry under a per-query manifest of live groups. An insert, delete, or update invalidates only the groups its row images belong to: a row that moves between groups retires the old group and the new one, while every other group keeps its cached entry. A row entering a brand-new group is recorded in the manifest so the next reader recomputes just that group, and a group whose last row leaves disappears from the result. Updates that touch only columns the aggregate does not read leave every group entry valid. All of this is generation-versioned like detail entries: a fixed read view keeps seeing the original aggregates, and a new reader always composes entries visible at its own generation, never a mix of two. Detail (non-aggregate) queries keep the invalidation rules described above unchanged.
+
 ## Run
 
 ```text
