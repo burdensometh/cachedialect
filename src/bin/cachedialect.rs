@@ -94,6 +94,31 @@ fn demo() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     println!("range-entry cache_hit={} rows={:?}", q4.cache_hit, q4.rows);
+    service
+        .transact(vec![WriteOp::upsert("users", user_with_null_note(3, 41, "Noa"))])
+        .map_err(|e| e.to_string())?;
+    let q5 = service
+        .query(
+            "select id,name from users where note is distinct from 'changed unread note' order by id",
+            &[],
+            CacheMode::Use,
+        )
+        .map_err(|e| e.to_string())?;
+    println!(
+        "distinct-from cache_hit={} rows={:?}",
+        q5.cache_hit, q5.rows
+    );
+    service
+        .query("select id from users where note is null", &[], CacheMode::Use)
+        .map_err(|e| e.to_string())?;
+    let q6 = service
+        .query(
+            "select id from users where note is not distinct from null",
+            &[],
+            CacheMode::Use,
+        )
+        .map_err(|e| e.to_string())?;
+    println!("null-synonym cache_hit={}", q6.cache_hit);
     let audit = audit_cache(&service);
     println!(
         "generation={} watermark={} safe={} entries={} invalidations={}",
@@ -112,5 +137,14 @@ fn user(id: i64, age: i64, name: &str, note: &str) -> Row {
         ("age".into(), Value::Int(age)),
         ("name".into(), Value::Text(name.into())),
         ("note".into(), Value::Text(note.into())),
+    ])
+}
+
+fn user_with_null_note(id: i64, age: i64, name: &str) -> Row {
+    BTreeMap::from([
+        ("id".into(), Value::Int(id)),
+        ("age".into(), Value::Int(age)),
+        ("name".into(), Value::Text(name.into())),
+        ("note".into(), Value::Null),
     ])
 }

@@ -1,10 +1,11 @@
 use super::{execute, Column, Database, DatabaseError, Row, WriteOp};
 use crate::cache::{
-    CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
+    BackfillReport, CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore,
+    DialectPhase, MigrationCompletion, ReadView,
 };
 use crate::changefeed::{ApplyReport, Consumer, ConsumerError};
 use crate::dependency::analyze_query;
-use crate::dialect::{bound_key, fingerprint, parse_query, ParseError, Value};
+use crate::dialect::{bound_key, fingerprint_for, parse_query, Dialect, ParseError, Value};
 use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum ServiceError {
     Cache(CacheError),
     Consumer(ConsumerError),
     Binding(String),
+    Unsupported(String),
     RequiredHitMiss,
 }
 
@@ -53,6 +55,7 @@ impl Display for ServiceError {
             Self::Cache(e) => Display::fmt(e, f),
             Self::Consumer(e) => Display::fmt(e, f),
             Self::Binding(e) => write!(f, "query binding: {e}"),
+            Self::Unsupported(e) => write!(f, "unsupported: {e}"),
             Self::RequiredHitMiss => write!(f, "cache hit was required"),
         }
     }
@@ -97,9 +100,16 @@ impl Default for CacheDialect {
 
 impl CacheDialect {
     pub fn new() -> Self {
+        Self::with_dialect(Dialect::current())
+    }
+
+    /// Starts a service pinned to one dialect. `Dialect::V2` reproduces the
+    /// frozen two-valued baseline so a store full of v2 entries can later be
+    /// migrated; `Dialect::V3` is the current three-valued dialect.
+    pub fn with_dialect(dialect: Dialect) -> Self {
         Self {
             database: Database::new(),
-            cache: CacheStore::new(),
+            cache: CacheStore::with_dialect(dialect),
             consumer: Consumer::new(1),
             next_transaction_id: 1,
             next_sequence: 1,
@@ -120,8 +130,43 @@ impl CacheDialect {
     pub fn stats(&self) -> CacheStats {
         self.cache.stats()
     }
-    pub fn begin_read(&self) -> ReadView {
-        self.cache.open_view()
+    /// Opens a read view pinned to the current read dialect and registers it.
+    /// Views held across a dialect migration keep their original dialect, so
+    /// old readers keep reading the v2 generation with v2 semantics. Release
+    /// long-held views with `end_read` so the legacy generation can retire.
+    pub fn begin_read(&mut self) -> ReadView {
+        let view = self.cache.open_view();
+        self.cache.register_view(view);
+        view
+    }
+    pub fn end_read(&mut self, view: ReadView) {
+        self.cache.release_view(view);
+    }
+    pub fn dialect_phase(&self) -> DialectPhase {
+        self.cache.dialect_phase()
+    }
+
+    /// Starts the v2 → v3 migration. During the migration v2 and v3 records
+    /// are readable side by side: old views keep their v2 fingerprints and
+    /// two-valued semantics, new reads use v3 fingerprints and three-valued
+    /// logic, and row changes invalidate both generations under their own
+    /// semantics.
+    pub fn begin_dialect_migration(&mut self) -> Result<(), ServiceError> {
+        self.cache.begin_dialect_migration()?;
+        Ok(())
+    }
+
+    /// Backfills v3 twins for up to `limit` v2 entries. Each key migrates
+    /// atomically and the call is idempotent, so a failure mid-backfill never
+    /// leaves a half-migrated key and re-running converges.
+    pub fn backfill_dialect(&mut self, limit: usize) -> Result<BackfillReport, ServiceError> {
+        Ok(self.cache.backfill_dialect(limit)?)
+    }
+
+    /// Drops the v2 generation once the backfill is complete and no legacy
+    /// read view still references it; otherwise reports why it defers.
+    pub fn complete_dialect_migration(&mut self) -> Result<MigrationCompletion, ServiceError> {
+        Ok(self.cache.complete_dialect_migration()?)
     }
 
     pub fn create_table(
@@ -166,7 +211,9 @@ impl CacheDialect {
         mode: CacheMode,
     ) -> Result<QueryOutcome, ServiceError> {
         let view = self.begin_read();
-        self.query_at(sql, params, mode, view)
+        let outcome = self.query_at(sql, params, mode, view);
+        self.end_read(view);
+        outcome
     }
 
     pub fn query_at(
@@ -176,9 +223,18 @@ impl CacheDialect {
         mode: CacheMode,
         view: ReadView,
     ) -> Result<QueryOutcome, ServiceError> {
-        let query = parse_query(sql)?;
+        // Canonicalizing first lets a v2 view serve `IS [NOT] DISTINCT FROM
+        // NULL` as plain `IS [NOT] NULL`; only a DISTINCT comparison against
+        // a non-NULL value genuinely requires the v3 dialect.
+        let query = parse_query(sql)?.canonicalized();
+        let dialect = view.dialect;
+        if dialect == Dialect::V2 && query.predicate.uses_is_distinct() {
+            return Err(ServiceError::Unsupported(
+                "IS DISTINCT FROM over a value requires a dialect v3 read view".into(),
+            ));
+        }
         let key = CacheKey {
-            fingerprint: fingerprint(&query),
+            fingerprint: fingerprint_for(dialect, &query),
             bound: bound_key(&query, params).map_err(ServiceError::Binding)?,
         };
         if mode != CacheMode::Bypass {
@@ -201,7 +257,7 @@ impl CacheDialect {
                 CacheLookup::Miss | CacheLookup::Unsafe => {}
             }
         }
-        let execution = execute(&self.database, &query, params, view.generation)?;
+        let execution = execute(&self.database, &query, params, view.generation, dialect)?;
         let mut published = None;
         let mut publish_rejection = None;
         if mode != CacheMode::Bypass && self.cache.feed_safe() {
@@ -209,9 +265,14 @@ impl CacheDialect {
                 .database
                 .table(&query.table)
                 .expect("executor checked table");
-            let evidence =
-                analyze_query(&query, params, &execution.evidence_rows, &table.primary_key)
-                    .map_err(|v| ServiceError::Binding(v.to_string()))?;
+            let evidence = analyze_query(
+                &query,
+                params,
+                &execution.evidence_rows,
+                &table.primary_key,
+                dialect,
+            )
+            .map_err(|v| ServiceError::Binding(v.to_string()))?;
             match self
                 .cache
                 .publish(key, execution.rows.clone(), evidence, view)

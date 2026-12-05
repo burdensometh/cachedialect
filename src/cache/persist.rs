@@ -39,11 +39,12 @@ pub struct PersistedCache {
 pub fn save_cache_file(path: impl AsRef<Path>, store: &CacheStore) -> Result<(), PersistError> {
     let path = path.as_ref();
     let tmp = temp_path(path);
-    let mut text = String::from("cachedialect-cache-v2\n");
+    let mut text = String::from("cachedialect-cache-v3\n");
     for entry in store.entries() {
         text.push_str(&format!(
-            "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             entry.id,
+            entry.key.fingerprint.version,
             entry.key.fingerprint.hash,
             hex(&entry.key.fingerprint.canonical),
             hex(&entry.key.bound),
@@ -100,6 +101,7 @@ pub fn load_cache_file(
     let version = match header {
         "cachedialect-cache-v1" => 1,
         "cachedialect-cache-v2" => 2,
+        "cachedialect-cache-v3" => 3,
         _ => return Err(PersistError::Invalid("unknown header".into())),
     };
     let mut imported = 0;
@@ -108,6 +110,37 @@ pub fn load_cache_file(
     for line in lines {
         let fields = line.split('\t').collect::<Vec<_>>();
         match fields.first().copied() {
+            Some("entry") if version == 3 && fields.len() == 9 => {
+                flush(&mut current, store, version, &mut imported, &mut reusable)?;
+                let id = parse_u64(fields[1])?;
+                let fingerprint_version = parse_u64(fields[2])? as u8;
+                if !(1..=3).contains(&fingerprint_version) {
+                    return Err(PersistError::Invalid(format!(
+                        "bad fingerprint version {fingerprint_version}"
+                    )));
+                }
+                let hash = parse_u64(fields[3])?;
+                let canonical = unhex(fields[4])?;
+                let bound = unhex(fields[5])?;
+                let generation = parse_u64(fields[6])?;
+                let watermark = parse_u64(fields[7])?;
+                let table = unhex(fields[8])?;
+                current = Some((
+                    id,
+                    CacheKey {
+                        fingerprint: Fingerprint {
+                            version: fingerprint_version,
+                            canonical,
+                            hash,
+                        },
+                        bound,
+                    },
+                    generation,
+                    watermark,
+                    table,
+                    Vec::new(),
+                ));
+            }
             Some("entry") if version == 2 && fields.len() == 8 => {
                 flush(&mut current, store, version, &mut imported, &mut reusable)?;
                 let id = parse_u64(fields[1])?;

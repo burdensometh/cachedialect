@@ -185,6 +185,16 @@ impl Parser {
             } else {
                 false
             };
+            if self.peek_word("distinct") {
+                self.pos += 1;
+                self.word("from")?;
+                let value = self.literal()?;
+                return Ok(Expr::IsDistinct {
+                    column,
+                    negated,
+                    value,
+                });
+            }
             self.word("null")?;
             return Ok(Expr::IsNull { column, negated });
         }
@@ -276,6 +286,7 @@ fn is_keyword(value: &str) -> bool {
             | "is"
             | "not"
             | "null"
+            | "distinct"
             | "order"
             | "by"
             | "limit"

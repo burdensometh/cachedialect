@@ -6,7 +6,15 @@ The public `CacheDialect` service supports table creation, transactional changes
 
 ## Query subset
 
-The parser accepts `SELECT` projections from one table with `WHERE` expressions joined by `AND` or `OR`, comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, `IN`, `IS NULL`, `ORDER BY`, and `LIMIT`. Values can be literals or positional placeholders such as `$1`. Keywords and unquoted identifiers are case-insensitive. Equivalent conjunction order and placeholder layout produce a stable semantic fingerprint; bound values remain part of the cache key.
+The parser accepts `SELECT` projections from one table with `WHERE` expressions joined by `AND` or `OR`, comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), `BETWEEN`, `IN`, `IS NULL`, `IS [NOT] DISTINCT FROM`, `ORDER BY`, and `LIMIT`. Values can be literals or positional placeholders such as `$1`. Keywords and unquoted identifiers are case-insensitive. Equivalent conjunction order and placeholder layout produce a stable semantic fingerprint; bound values remain part of the cache key.
+
+## Dialects and NULL semantics
+
+Predicates are evaluated under an explicit dialect. Dialect v2 is the frozen two-valued baseline. Dialect v3 evaluates NULL comparisons with explicit three-valued logic (`TRUE`/`FALSE`/`UNKNOWN`): a row enters a `WHERE` result only when the predicate is `TRUE`, and `IS [NOT] DISTINCT FROM` provides the NULL-safe (in)equality that never yields `UNKNOWN`.
+
+Fingerprints never mix across dialects: the dialect version is part of the cache key, so a v3 fingerprint can never hit a v2 entry or vice versa. Within one dialect, synonymous NULL predicates still merge — `IS DISTINCT FROM NULL` canonicalizes to `IS NOT NULL` and `IS NOT DISTINCT FROM NULL` to `IS NULL`, so they share one cache entry.
+
+A store holding v2 entries migrates to v3 in place. `begin_dialect_migration` keeps both generations readable side by side: read views opened before the migration keep their v2 fingerprints and two-valued semantics, new reads use v3. A row change invalidates both sets of entries, each under its own recorded semantics. `backfill_dialect` installs a v3 twin per v2 entry — atomically per key and idempotently across failures, so a failed backfill never leaves a half-migrated key and re-running it converges. `complete_dialect_migration` drops the v2 generation only after the backfill is complete and no legacy read view still references it; `clear_retired_before` never collects a v2 generation pinned by an open legacy view. `CacheDialect::with_dialect(Dialect::V2)` starts a service on the old dialect to reproduce pre-migration stores.
 
 ## Run
 
@@ -20,8 +28,8 @@ cargo run -- workload 2000
 
 ## Persistent formats
 
-`cache::persist` writes the current v2 text format atomically and reads native v1 records produced by `cache::persist::write_v1_sample`. V1 has no interval/frontier evidence, so imported records are retained for inspection but are conservatively ineligible for semantic reuse until refreshed. This prevents an old record from becoming a false hit after restart.
+`cache::persist` writes the current v3 text format atomically (each entry records its fingerprint dialect version) and reads native v1 and v2 records. V1 has no interval/frontier evidence, so imported records are retained for inspection but are conservatively ineligible for semantic reuse until refreshed. This prevents an old record from becoming a false hit after restart.
 
 ## Failure controls
 
-The production API exposes deterministic fault points at transaction batch apply, cache manifest publication, and checkpoint replacement. They are off by default and return an explicit error before or after the documented durable boundary. Author-only schedules and expected failures live outside this source tree.
+The production API exposes deterministic fault points at transaction batch apply, cache manifest publication, checkpoint replacement, and dialect backfill. They are off by default and return an explicit error before or after the documented durable boundary. Author-only schedules and expected failures live outside this source tree.

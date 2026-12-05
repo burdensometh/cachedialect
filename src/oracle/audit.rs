@@ -1,10 +1,11 @@
-use crate::cache::CacheStats;
+use crate::cache::{CacheStats, DialectPhase};
 use crate::engine::CacheDialect;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
     pub id: u64,
     pub fingerprint_hash: u64,
+    pub fingerprint_version: u8,
     pub table: String,
     pub row_count: usize,
     pub published_generation: u64,
@@ -20,6 +21,7 @@ pub struct AuditSnapshot {
     pub cache_generation: u64,
     pub feed_watermark: u64,
     pub feed_safe: bool,
+    pub dialect_phase: DialectPhase,
     pub entries: Vec<AuditEntry>,
     pub stats: CacheStats,
 }
@@ -31,6 +33,7 @@ pub fn audit_cache(service: &CacheDialect) -> AuditSnapshot {
         .map(|entry| AuditEntry {
             id: entry.id,
             fingerprint_hash: entry.key.fingerprint.hash,
+            fingerprint_version: entry.key.fingerprint.version,
             table: entry.evidence.table.clone(),
             row_count: entry.rows.len(),
             published_generation: entry.published_generation,
@@ -45,6 +48,7 @@ pub fn audit_cache(service: &CacheDialect) -> AuditSnapshot {
         cache_generation: cache.generation(),
         feed_watermark: cache.feed_watermark(),
         feed_safe: cache.feed_safe(),
+        dialect_phase: cache.dialect_phase(),
         entries,
         stats: service.stats(),
     }

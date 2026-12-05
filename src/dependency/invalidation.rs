@@ -1,5 +1,5 @@
 use super::QueryEvidence;
-use crate::dialect::Value;
+use crate::dialect::{Dialect, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type RowImage = BTreeMap<String, Value>;
@@ -47,20 +47,10 @@ pub fn classify_change(
     }
 
     let old_match = old
-        .and_then(|row| {
-            evidence
-                .predicate
-                .evaluate(|c| row.get(c).cloned(), &evidence.params)
-                .ok()
-        })
+        .map(|row| predicate_matches(evidence, row))
         .unwrap_or(false);
     let new_match = new
-        .and_then(|row| {
-            evidence
-                .predicate
-                .evaluate(|c| row.get(c).cloned(), &evidence.params)
-                .ok()
-        })
+        .map(|row| predicate_matches(evidence, row))
         .unwrap_or(false);
     if old_match && new_match {
         return ChangeImpact::Invalidates {
@@ -88,6 +78,26 @@ pub fn classify_change(
         }
     }
     ChangeImpact::OutsidePredicate
+}
+
+/// Evaluates the evidence predicate against a row image under the dialect the
+/// evidence was recorded with. v2 entries keep the frozen two-valued reading;
+/// v3 entries use explicit three-valued logic where only `Tri::True` counts as
+/// a match. This keeps coexisting generations each invalidated by their own
+/// semantics during a migration.
+fn predicate_matches(evidence: &QueryEvidence, row: &RowImage) -> bool {
+    let get = |column: &str| row.get(column).cloned();
+    match Dialect::from_version(evidence.version) {
+        Some(Dialect::V3) => evidence
+            .predicate
+            .evaluate_tri(get, &evidence.params)
+            .map(|tri| tri.is_true())
+            .unwrap_or(false),
+        _ => evidence
+            .predicate
+            .evaluate(get, &evidence.params)
+            .unwrap_or(false),
+    }
 }
 
 fn can_precede_frontier(row: &RowImage, frontier: &super::TopKFrontier) -> bool {
@@ -123,7 +133,7 @@ mod tests {
     #[test]
     fn detects_row_entering_range_but_ignores_unread_column() {
         let q = parse_query("select id from users where age between 18 and 30").unwrap();
-        let evidence = analyze_query(&q, &[], &[row(1, 20, "a")], "id").unwrap();
+        let evidence = analyze_query(&q, &[], &[row(1, 20, "a")], "id", Dialect::V3).unwrap();
         let old = row(2, 17, "a");
         let new = row(2, 18, "a");
         assert!(classify_change(

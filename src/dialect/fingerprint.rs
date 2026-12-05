@@ -1,4 +1,4 @@
-use super::ast::{Expr, Literal, Query, SelectItem, Value};
+use super::ast::{Dialect, Expr, Literal, Query, SelectItem, Value};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -9,7 +9,17 @@ pub struct Fingerprint {
     pub hash: u64,
 }
 
+/// Fingerprints under the current dialect (v3, three-valued NULL logic).
 pub fn fingerprint(query: &Query) -> Fingerprint {
+    fingerprint_for(Dialect::current(), query)
+}
+
+/// Fingerprints never mix across dialects: the version is hashed into the
+/// fingerprint and stored alongside it, so a v3 key can never collide with a
+/// v2 key even when the canonical text is identical. Synonymous NULL
+/// predicates are canonicalized before hashing, so `IS [NOT] DISTINCT FROM
+/// NULL` merges with `IS [NOT] NULL` under the same dialect.
+pub fn fingerprint_for(dialect: Dialect, query: &Query) -> Fingerprint {
     let projection = query
         .projection
         .iter()
@@ -25,28 +35,34 @@ pub fn fingerprint(query: &Query) -> Fingerprint {
         .map(|v| format!("{}:{}", v.column, if v.descending { "d" } else { "a" }))
         .collect::<Vec<_>>()
         .join(",");
+    let predicate = query.predicate.canonicalize();
     let canonical = format!(
         "select:{projection}|from:{}|where:{}|order:{order}|limit:{}",
         query.table,
-        expr_key(&query.predicate, false),
+        expr_key(&predicate, false),
         query
             .limit
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-".into())
     );
-    let mut hasher = DefaultHasher::new();
-    2u8.hash(&mut hasher);
-    canonical.hash(&mut hasher);
     Fingerprint {
-        version: 2,
+        version: dialect.version(),
+        hash: versioned_hash(dialect.version(), &canonical),
         canonical,
-        hash: hasher.finish(),
     }
+}
+
+pub(crate) fn versioned_hash(version: u8, canonical: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    version.hash(&mut hasher);
+    canonical.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn bound_key(query: &Query, params: &[Value]) -> Result<String, String> {
     let mut parts = Vec::new();
-    collect_bound(&query.predicate, params, &mut parts)?;
+    let predicate = query.predicate.canonicalize();
+    collect_bound(&predicate, params, &mut parts)?;
     Ok(parts.join("|"))
 }
 
@@ -80,6 +96,14 @@ fn expr_key(expr: &Expr, include_parameter_index: bool) -> String {
             format!("in:{column}:{}", values.join(","))
         }
         Expr::IsNull { column, negated } => format!("null:{column}:{negated}"),
+        Expr::IsDistinct {
+            column,
+            negated,
+            value,
+        } => format!(
+            "dist:{column}:{negated}:{}",
+            literal_key(value, !include_parameter_index)
+        ),
         Expr::And(items) => {
             let mut keys = flatten(items, true)
                 .iter()
@@ -117,6 +141,14 @@ fn collect_bound(expr: &Expr, params: &[Value], out: &mut Vec<String>) -> Result
         Expr::Compare { column, op, value } => out.push(format!(
             "{column}:{}:{}",
             op.symbol(),
+            value.resolve(params)?.encode()
+        )),
+        Expr::IsDistinct {
+            column,
+            negated,
+            value,
+        } => out.push(format!(
+            "{column}:dist:{negated}:{}",
             value.resolve(params)?.encode()
         )),
         Expr::Between { column, low, high } => out.push(format!(

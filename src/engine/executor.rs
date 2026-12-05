@@ -1,5 +1,5 @@
 use super::{Database, DatabaseError, Row};
-use crate::dialect::{Query, SelectItem, Value};
+use crate::dialect::{Dialect, Query, SelectItem, Value};
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub fn execute(
     query: &Query,
     params: &[Value],
     generation: u64,
+    dialect: Dialect,
 ) -> Result<Execution, DatabaseError> {
     let table = database
         .table(&query.table)
@@ -24,10 +25,17 @@ pub fn execute(
     let mut scanned = 0;
     for (_, row) in table.visible_rows(generation) {
         scanned += 1;
-        let is_match = query
-            .predicate
-            .evaluate(|column| row.get(column).cloned(), params)
-            .map_err(DatabaseError::InvalidRow)?;
+        let is_match = match dialect {
+            Dialect::V2 => query
+                .predicate
+                .evaluate(|column| row.get(column).cloned(), params)
+                .map_err(DatabaseError::InvalidRow)?,
+            Dialect::V3 => query
+                .predicate
+                .evaluate_tri(|column| row.get(column).cloned(), params)
+                .map_err(DatabaseError::InvalidRow)?
+                .is_true(),
+        };
         if is_match {
             matched.push(row.clone());
         }

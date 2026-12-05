@@ -1,6 +1,6 @@
 use super::evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
 use super::interval::{Bound, Interval, IntervalSet};
-use crate::dialect::{CmpOp, Expr, Literal, Query, SelectItem, Value};
+use crate::dialect::{CmpOp, Dialect, Expr, Literal, Query, SelectItem, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
@@ -20,6 +20,7 @@ pub fn analyze_query(
     params: &[Value],
     result_rows: &[BTreeMap<String, Value>],
     primary_key: &str,
+    dialect: Dialect,
 ) -> Result<QueryEvidence, AnalysisError> {
     let mut reads = ColumnReadSet::default();
     for item in &query.projection {
@@ -61,7 +62,7 @@ pub fn analyze_query(
     };
 
     Ok(QueryEvidence {
-        version: 2,
+        version: dialect.version(),
         table: query.table.clone(),
         predicate: query.predicate.clone(),
         params: params.to_vec(),
@@ -89,7 +90,11 @@ fn add_intervals(
     out: &mut Vec<Interval>,
 ) -> Result<bool, AnalysisError> {
     match expr {
-        Expr::True | Expr::IsNull { .. } => Ok(matches!(expr, Expr::True)),
+        // IS NULL and IS DISTINCT FROM accept NULLs, which a plain value
+        // interval cannot contain, so they never complete an interval set.
+        Expr::True | Expr::IsNull { .. } | Expr::IsDistinct { .. } => {
+            Ok(matches!(expr, Expr::True))
+        }
         Expr::Compare { column, op, value } => {
             let value = resolve(value, params)?;
             let interval = match op {
