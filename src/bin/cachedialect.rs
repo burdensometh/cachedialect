@@ -1,6 +1,6 @@
 use cachedialect::dialect::Value;
 use cachedialect::engine::{CacheDialect, CacheMode, Column, ColumnType, Row, WriteOp};
-use cachedialect::oracle::{audit_cache, run_workload};
+use cachedialect::oracle::{audit_cache, run_disjunctive_workload, run_workload};
 use std::collections::BTreeMap;
 
 fn main() {
@@ -11,14 +11,36 @@ fn main() {
             let operations = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(2000);
             match run_workload(operations) {
                 Ok(report) => {
-                    println!("operations={} queries={} writes={} hits={} invalidations={} candidates={} mismatches={}", report.operations, report.queries, report.writes, report.cache_hits, report.invalidations, report.examined_candidates, report.mismatches);
+                    println!("operations={} queries={} writes={} hits={} invalidations={} candidates={} filtered={} mismatches={}", report.operations, report.queries, report.writes, report.cache_hits, report.invalidations, report.examined_candidates, report.filtered_candidates, report.mismatches);
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Some("disjunction") => {
+            let operations = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(2000);
+            match run_disjunctive_workload(operations) {
+                Ok(report) => {
+                    let d = report.differential;
+                    println!(
+                        "operations={} queries={} writes={} result_mismatches={} checked={} filtered={} prune_violations={} superset_violations={} eval_errors={}",
+                        report.operations,
+                        report.queries,
+                        report.writes,
+                        report.result_mismatches,
+                        d.decisions_checked,
+                        d.decisions_filtered,
+                        d.prune_soundness_violations,
+                        d.interval_superset_violations,
+                        d.evaluation_errors
+                    );
                     Ok(())
                 }
                 Err(error) => Err(error.to_string()),
             }
         }
         Some(other) => Err(format!(
-            "unknown command {other:?}; use demo or workload [operations]"
+            "unknown command {other:?}; use demo, workload [operations], or disjunction [operations]"
         )),
     };
     if let Err(error) = result {

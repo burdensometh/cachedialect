@@ -1,5 +1,5 @@
 use super::evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
-use super::interval::{Bound, Interval, IntervalSet};
+use super::interval::{Bound, Interval, IntervalBranch, IntervalSet};
 use crate::dialect::{CmpOp, Expr, Literal, Query, SelectItem, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
@@ -74,22 +74,25 @@ pub fn analyze_query(
     })
 }
 
+/// Build the disjunctive interval summary of a predicate. Each returned
+/// branch is a conjunctive set of per-column intervals that over-approximates
+/// one DNF term of the predicate. If any sub-expression cannot be expressed
+/// as intervals (`!=`, multi-value `IN`, `IS [NOT] NULL`) the whole summary
+/// is marked incomplete so callers fall back to examining every change.
 fn extract_intervals(expr: &Expr, params: &[Value]) -> Result<IntervalSet, AnalysisError> {
-    let mut intervals = Vec::new();
-    let complete = add_intervals(expr, params, &mut intervals)?;
-    Ok(IntervalSet {
-        intervals,
-        complete,
+    let branches = dnf(expr, params)?;
+    Ok(match branches {
+        Some(branches) => IntervalSet::complete(branches),
+        None => IntervalSet::incomplete(),
     })
 }
 
-fn add_intervals(
-    expr: &Expr,
-    params: &[Value],
-    out: &mut Vec<Interval>,
-) -> Result<bool, AnalysisError> {
+/// Returns `Ok(None)` when the expression cannot be summarized completely.
+fn dnf(expr: &Expr, params: &[Value]) -> Result<Option<Vec<IntervalBranch>>, AnalysisError> {
     match expr {
-        Expr::True | Expr::IsNull { .. } => Ok(matches!(expr, Expr::True)),
+        Expr::True => Ok(Some(vec![IntervalBranch::default()])),
+        // NULL tests have no interval representation; conservatively refuse.
+        Expr::IsNull { .. } => Ok(None),
         Expr::Compare { column, op, value } => {
             let value = resolve(value, params)?;
             let interval = match op {
@@ -126,13 +129,14 @@ fn add_intervals(
                         inclusive: true,
                     }),
                 },
-                CmpOp::Ne => return Ok(false),
+                // An open-ended exclusion can match values of every type and
+                // cannot be captured as a finite interval.
+                CmpOp::Ne => return Ok(None),
             };
-            out.push(interval);
-            Ok(true)
+            Ok(Some(vec![IntervalBranch::new(vec![interval])]))
         }
         Expr::Between { column, low, high } => {
-            out.push(Interval {
+            Ok(Some(vec![IntervalBranch::new(vec![Interval {
                 column: column.clone(),
                 lower: Some(Bound {
                     value: resolve(low, params)?,
@@ -142,36 +146,66 @@ fn add_intervals(
                     value: resolve(high, params)?,
                     inclusive: true,
                 }),
-            });
-            Ok(true)
+            }])]))
         }
         Expr::In { column, values } => {
             if values.len() == 1 {
-                out.push(Interval::point(
+                Ok(Some(vec![IntervalBranch::new(vec![Interval::point(
                     column.clone(),
                     resolve(&values[0], params)?,
-                ));
-                Ok(true)
+                )])]))
             } else {
-                Ok(false)
+                // A disjoint set of points has no single convex interval;
+                // representing it would require unions inside a branch.
+                Ok(None)
             }
         }
         Expr::And(items) => {
-            let mut complete = true;
+            let mut combined = vec![IntervalBranch::default()];
             for item in items {
-                complete &= add_intervals(item, params, out)?;
+                let Some(item_branches) = dnf(item, params)? else {
+                    return Ok(None);
+                };
+                combined = cross_product(combined, item_branches);
             }
-            merge_same_columns(out);
-            Ok(complete)
+            for branch in &mut combined {
+                merge_same_columns(&mut branch.intervals);
+            }
+            Ok(Some(combined))
         }
-        Expr::Or(_) => Ok(false),
+        Expr::Or(items) => {
+            let mut union = Vec::new();
+            for item in items {
+                let Some(item_branches) = dnf(item, params)? else {
+                    return Ok(None);
+                };
+                union.extend(item_branches);
+            }
+            Ok(Some(union))
+        }
     }
+}
+
+/// Distribute a conjunct over an existing set of DNF branches: every existing
+/// branch is paired with every branch contributed by the conjunct.
+fn cross_product(left: Vec<IntervalBranch>, right: Vec<IntervalBranch>) -> Vec<IntervalBranch> {
+    let mut out = Vec::with_capacity(left.len() * right.len().max(1));
+    for lhs in left {
+        for rhs in &right {
+            let mut intervals = lhs.intervals.clone();
+            intervals.extend(rhs.intervals.iter().cloned());
+            out.push(IntervalBranch::new(intervals));
+        }
+    }
+    out
 }
 
 fn resolve(value: &Literal, params: &[Value]) -> Result<Value, AnalysisError> {
     value.resolve(params).map_err(AnalysisError)
 }
 
+/// Intersect the per-column intervals inside one conjunctive branch, keeping
+/// the strictest bound on each side.
 fn merge_same_columns(intervals: &mut Vec<Interval>) {
     let mut merged: BTreeMap<String, Interval> = BTreeMap::new();
     for interval in intervals.drain(..) {
@@ -213,5 +247,103 @@ fn stricter_upper(old: Option<Bound>, new: Bound) -> Option<Bound> {
             }),
             _ => Some(old),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::parse_query;
+
+    fn intervals_of(sql: &str) -> IntervalSet {
+        let query = parse_query(sql).unwrap();
+        extract_intervals(&query.predicate, &[]).unwrap()
+    }
+
+    #[test]
+    fn or_predicate_produces_two_complete_branches() {
+        let set = intervals_of(
+            "select id from accounts where region = 'east' or balance between 10 and 20",
+        );
+        assert!(set.complete);
+        assert_eq!(set.branches.len(), 2);
+        assert_eq!(set.branches[0].intervals.len(), 1);
+        assert_eq!(set.branches[1].intervals.len(), 1);
+        let columns: BTreeSet<&str> = set
+            .branches
+            .iter()
+            .flat_map(|b| b.intervals.iter().map(|i| i.column.as_str()))
+            .collect();
+        assert!(columns.contains("region"));
+        assert!(columns.contains("balance"));
+    }
+
+    #[test]
+    fn and_inside_or_stays_conjunctive_per_branch() {
+        let set = intervals_of("select id from t where (a >= 1 and a <= 5) or (b > 7 and b < 9)");
+        assert!(set.complete);
+        assert_eq!(set.branches.len(), 2);
+        // Same-column conjunction inside a branch is intersected into one
+        // interval rather than emitted twice.
+        assert_eq!(set.branches[0].intervals.len(), 1);
+        assert_eq!(set.branches[0].intervals[0].column, "a");
+        assert_eq!(set.branches[1].intervals.len(), 1);
+        assert_eq!(set.branches[1].intervals[0].column, "b");
+    }
+
+    #[test]
+    fn and_distributes_across_or_branches() {
+        // (x = 1) AND (y = 2 OR y = 3) -> two branches, each with x and y.
+        let set = intervals_of("select id from t where x = 1 and (y = 2 or y = 3)");
+        assert!(set.complete);
+        assert_eq!(set.branches.len(), 2);
+        for branch in &set.branches {
+            let columns: BTreeSet<&str> =
+                branch.intervals.iter().map(|i| i.column.as_str()).collect();
+            assert_eq!(columns, BTreeSet::from(["x", "y"]));
+        }
+    }
+
+    #[test]
+    fn unsupported_shapes_force_incomplete_summary() {
+        assert!(!intervals_of("select id from t where a != 1 or b = 2").complete);
+        assert!(!intervals_of("select id from t where a in (1, 2) or b = 3").complete);
+        assert!(!intervals_of("select id from t where a is null or b = 4").complete);
+        assert!(!intervals_of("select id from t where a is not null").complete);
+    }
+
+    #[test]
+    fn plain_conjunction_still_yields_one_merged_branch() {
+        let set = intervals_of(
+            "select id from t where balance >= 10 and balance <= 20 and region = 'east'",
+        );
+        assert!(set.complete);
+        assert_eq!(set.branches.len(), 1);
+        let columns: BTreeSet<&str> = set.branches[0]
+            .intervals
+            .iter()
+            .map(|i| i.column.as_str())
+            .collect();
+        assert_eq!(columns, BTreeSet::from(["balance", "region"]));
+        let balance = set.branches[0]
+            .intervals
+            .iter()
+            .find(|i| i.column == "balance")
+            .unwrap();
+        assert_eq!(balance.lower.as_ref().unwrap().value, Value::Int(10));
+        assert_eq!(balance.upper.as_ref().unwrap().value, Value::Int(20));
+    }
+
+    #[test]
+    fn parameterized_bounds_resolve_into_intervals() {
+        let query =
+            parse_query("select id from t where region = $1 or balance between $2 and $3").unwrap();
+        let set = extract_intervals(
+            &query.predicate,
+            &[Value::Text("east".into()), Value::Int(10), Value::Int(20)],
+        )
+        .unwrap();
+        assert!(set.complete);
+        assert_eq!(set.branches.len(), 2);
     }
 }

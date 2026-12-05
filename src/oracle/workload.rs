@@ -12,6 +12,7 @@ pub struct WorkloadReport {
     pub mismatches: usize,
     pub invalidations: u64,
     pub examined_candidates: u64,
+    pub filtered_candidates: u64,
 }
 
 pub fn run_workload(operations: usize) -> Result<WorkloadReport, ServiceError> {
@@ -95,6 +96,7 @@ pub fn run_workload(operations: usize) -> Result<WorkloadReport, ServiceError> {
     report.cache_hits = stats.hits;
     report.invalidations = stats.invalidations;
     report.examined_candidates = stats.examined_candidates;
+    report.filtered_candidates = stats.filtered_candidates;
     Ok(report)
 }
 

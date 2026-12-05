@@ -4,8 +4,11 @@ use cachedialect::cache::{
 use cachedialect::changefeed::ConsumerFault;
 use cachedialect::dialect::{parse_query, Value};
 use cachedialect::engine::{CacheDialect, CacheMode, Column, ColumnType, Row, WriteOp};
-use cachedialect::oracle::{compare_query, run_workload};
+use cachedialect::oracle::{
+    audit_changes, compare_query, run_disjunctive_workload, run_workload, ObservedChange,
+};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -206,6 +209,183 @@ fn cached_path_matches_independent_bypass_and_workload() {
     let report = run_workload(300).unwrap();
     assert_eq!(report.mismatches, 0);
     assert!(report.queries > 100);
+}
+
+fn account_service() -> CacheDialect {
+    let mut service = CacheDialect::new();
+    service
+        .create_table(
+            "accounts",
+            "id",
+            vec![
+                Column::new("id", ColumnType::Int, false),
+                Column::new("region", ColumnType::Text, false),
+                Column::new("balance", ColumnType::Int, false),
+                Column::new("note", ColumnType::Text, true),
+            ],
+        )
+        .unwrap();
+    service
+        .transact(vec![
+            WriteOp::upsert("accounts", account(1, "east", 0, "seed")),
+            WriteOp::upsert("accounts", account(2, "west", 15, "seed")),
+            WriteOp::upsert("accounts", account(3, "west", 0, "seed")),
+        ])
+        .unwrap();
+    service
+}
+
+fn account(id: i64, region: &str, balance: i64, note: &str) -> Row {
+    BTreeMap::from([
+        ("id".into(), Value::Int(id)),
+        ("region".into(), Value::Text(region.into())),
+        ("balance".into(), Value::Int(balance)),
+        ("note".into(), Value::Text(note.into())),
+    ])
+}
+
+const DISJUNCTIVE: &str =
+    "select id from accounts where region = 'east' or balance between 10 and 20 order by id";
+
+#[test]
+fn disjunctive_cache_invalidates_on_entry_leave_and_branch_move() {
+    let mut service = account_service();
+    let initial = service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    // Rows 1 (east) and 2 (balance 15) match; row 3 matches neither.
+    assert_eq!(initial.rows.len(), 2);
+    assert!(!initial.cache_hit);
+
+    // Row 3 enters the balance branch (neither branch before).
+    service
+        .transact(vec![WriteOp::upsert(
+            "accounts",
+            account(3, "west", 12, "enter"),
+        )])
+        .unwrap();
+    let after_entry = service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    assert!(!after_entry.cache_hit);
+    assert_eq!(after_entry.rows.len(), 3);
+
+    // Re-cache the new result.
+    service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+
+    // Row 1 leaves the region branch into the outside region.
+    service
+        .transact(vec![WriteOp::upsert(
+            "accounts",
+            account(1, "west", 0, "leave"),
+        )])
+        .unwrap();
+    let after_leave = service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    assert!(!after_leave.cache_hit);
+
+    // Re-cache, then move row 1 from the region branch to the balance branch.
+    service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    service
+        .transact(vec![WriteOp::upsert(
+            "accounts",
+            account(1, "west", 18, "move"),
+        )])
+        .unwrap();
+    let after_move = service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    assert!(!after_move.cache_hit);
+    // The row still satisfies the predicate overall, but its branch changed,
+    // so the cached result had to be rebuilt.
+    assert!(after_move
+        .rows
+        .iter()
+        .any(|row| row.get("id") == Some(&Value::Int(1))));
+}
+
+#[test]
+fn disjunctive_change_outside_both_branches_preserves_entry() {
+    let mut service = account_service();
+    service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    let before = service.stats();
+
+    // Row 3 is west with balance 0: stays outside both branches on update.
+    service
+        .transact(vec![WriteOp::upsert(
+            "accounts",
+            account(3, "west", 5, "still outside"),
+        )])
+        .unwrap();
+    let after = service.stats();
+    assert_eq!(after.filtered_candidates, before.filtered_candidates + 1);
+    assert_eq!(after.examined_candidates, before.examined_candidates);
+    assert_eq!(after.invalidations, before.invalidations);
+
+    let outcome = service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+    assert!(outcome.cache_hit);
+    assert_eq!(outcome.rows.len(), 2);
+}
+
+#[test]
+fn topk_frontier_entries_are_not_interval_pruned() {
+    let mut service = account_service();
+    let sql =
+        "select id from accounts where region = 'east' or balance between 10 and 20 order by id limit 2";
+    service.query(sql, &[], CacheMode::Use).unwrap();
+    let before = service.stats();
+
+    // Row 3 stays outside the predicate, but a LIMIT/ORDER BY frontier means
+    // the optimizer must not prune it: a future row could cross the frontier.
+    service
+        .transact(vec![WriteOp::upsert(
+            "accounts",
+            account(3, "west", 5, "outside but frontier-guarded"),
+        )])
+        .unwrap();
+    let after = service.stats();
+    assert_eq!(after.filtered_candidates, before.filtered_candidates);
+    assert!(after.examined_candidates > before.examined_candidates);
+}
+
+#[test]
+fn differential_oracle_agrees_with_full_predicate_per_decision() {
+    let mut service = account_service();
+    service.query(DISJUNCTIVE, &[], CacheMode::Use).unwrap();
+
+    let outside = account(3, "west", 0, "before");
+    let entering = account(3, "west", 15, "after");
+    let changed = BTreeSet::from(["balance".to_string()]);
+    let changes = vec![ObservedChange {
+        table: "accounts",
+        old: Some(&outside),
+        new: Some(&entering),
+        changed_columns: &changed,
+    }];
+    let report = audit_changes(service.cache(), &changes);
+    assert!(report.sound());
+    // The change enters a branch, so it is not filtered and is audited.
+    assert!(report.decisions_checked >= 1);
+    assert_eq!(report.prune_soundness_violations, 0);
+
+    // A genuinely outside-to-outside change must be filtered, and the
+    // independent full-predicate evaluation must confirm both images reject.
+    let far_old = account(3, "west", 0, "far");
+    let far_new = account(3, "west", 5, "farther");
+    let changes = vec![ObservedChange {
+        table: "accounts",
+        old: Some(&far_old),
+        new: Some(&far_new),
+        changed_columns: &changed,
+    }];
+    let report = audit_changes(service.cache(), &changes);
+    assert!(report.sound());
+    assert!(report.decisions_filtered >= 1);
+}
+
+#[test]
+fn randomized_disjunctive_workload_stays_sound_and_matches_bypass() {
+    let report = run_disjunctive_workload(500).unwrap();
+    assert_eq!(report.result_mismatches, 0);
+    assert!(report.queries > 0);
+    assert!(report.writes > 0);
+    assert!(report.differential.sound());
+    // The workload deliberately moves rows across branch boundaries, so the
+    // optimization must demonstrably have filtered some decisions.
+    assert!(report.differential.decisions_filtered > 0);
 }
 
 fn temp_dir(label: &str) -> PathBuf {

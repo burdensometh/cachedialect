@@ -1,6 +1,8 @@
 use super::entry::{CacheEntry, CacheKey, CacheReceipt, CachedRows};
 use super::view::ReadView;
-use crate::dependency::{classify_change, ChangeImpact, QueryEvidence, RowImage};
+use crate::dependency::{
+    classify_change, interval_prunable, ChangeImpact, QueryEvidence, RowImage,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
@@ -64,6 +66,7 @@ pub struct CacheStats {
     pub rejected_publishes: u64,
     pub invalidations: u64,
     pub examined_candidates: u64,
+    pub filtered_candidates: u64,
     pub ignored_changes: u64,
     pub active_entries: usize,
     pub retained_generations: usize,
@@ -220,7 +223,16 @@ impl CacheStore {
             if entry.invalidated_generation.is_some() {
                 continue;
             }
-            self.stats.examined_candidates += 1;
+            // Disjunctive interval pre-filter: changes whose old and new row
+            // images both fall outside every predicate branch never reach the
+            // full predicate evaluation. Everything that fails open still
+            // counts as an examined candidate. The rule is shared with
+            // classify_change so the counters cannot drift from the decision.
+            if interval_prunable(&entry.evidence, old, new) {
+                self.stats.filtered_candidates += 1;
+            } else {
+                self.stats.examined_candidates += 1;
+            }
             let impact = classify_change(&entry.evidence, table, old, new, changed_columns);
             if impact.invalidates() {
                 entry.invalidated_generation = Some(generation);

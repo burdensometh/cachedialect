@@ -64,10 +64,7 @@ impl QueryEvidence {
                 all_columns: true,
                 ..ColumnReadSet::default()
             },
-            intervals: IntervalSet {
-                intervals: Vec::new(),
-                complete: false,
-            },
+            intervals: IntervalSet::incomplete(),
             observed_keys: BTreeSet::new(),
             frontier: None,
             result_rows: 0,

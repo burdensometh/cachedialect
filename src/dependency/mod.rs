@@ -6,4 +6,4 @@ mod invalidation;
 pub use analyzer::{analyze_query, AnalysisError};
 pub use evidence::{ColumnReadSet, QueryEvidence, TopKFrontier};
 pub use interval::{Bound, Interval, IntervalSet};
-pub use invalidation::{classify_change, ChangeImpact, RowImage};
+pub use invalidation::{classify_change, interval_prunable, ChangeImpact, RowImage};
