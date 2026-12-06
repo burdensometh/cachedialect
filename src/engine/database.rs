@@ -160,6 +160,100 @@ impl Database {
         })
     }
 
+    /// Applies the folded net result of an interactive transaction.
+    ///
+    /// The caller has already collapsed every staged mutation of a row into a
+    /// single operation, so each `(table, key)` appears at most once. The old
+    /// image used for each `RowChange` is the committed image at the commit
+    /// boundary (not the transaction snapshot): this is the folded change from
+    /// before commit to after commit. A net upsert whose canonical image equals
+    /// the current committed row (an edit that was undone, or a same-value
+    /// write) is dropped entirely: no row version and no feed change is emitted.
+    pub fn apply_net(
+        &mut self,
+        transaction_id: u64,
+        sequence: u64,
+        operations: Vec<WriteOp>,
+    ) -> Result<TransactionBatch, DatabaseError> {
+        let generation = self.generation + 1;
+        let mut prepared = Vec::new();
+        let mut touched = BTreeSet::new();
+        for operation in operations {
+            match operation {
+                WriteOp::Upsert { table, mut row } => {
+                    let table = table.to_ascii_lowercase();
+                    normalize_row(&mut row);
+                    let schema = self
+                        .tables
+                        .get(&table)
+                        .ok_or_else(|| DatabaseError::UnknownTable(table.clone()))?;
+                    validate_row(schema, &row)?;
+                    let key = row
+                        .get(&schema.primary_key)
+                        .expect("validated key")
+                        .encode();
+                    if !touched.insert((table.clone(), key.clone())) {
+                        return Err(DatabaseError::DuplicateOperation { table, key });
+                    }
+                    let current = schema.visible_row(&key, self.generation).cloned();
+                    if let Some(old) = &current {
+                        if canonical_image(schema, old) == canonical_image(schema, &row) {
+                            continue;
+                        }
+                    }
+                    let change = match current {
+                        Some(old) => {
+                            RowChange::update(table.clone(), key.clone(), old, row.clone())
+                        }
+                        None => RowChange::insert(table.clone(), key.clone(), row.clone()),
+                    };
+                    prepared.push((table, key, Some(row), change));
+                }
+                WriteOp::Delete { table, key } => {
+                    let table = table.to_ascii_lowercase();
+                    let encoded = key.encode();
+                    let schema = self
+                        .tables
+                        .get(&table)
+                        .ok_or_else(|| DatabaseError::UnknownTable(table.clone()))?;
+                    if !touched.insert((table.clone(), encoded.clone())) {
+                        return Err(DatabaseError::DuplicateOperation {
+                            table,
+                            key: encoded,
+                        });
+                    }
+                    let old = schema
+                        .visible_row(&encoded, self.generation)
+                        .cloned()
+                        .ok_or_else(|| DatabaseError::MissingRow {
+                            table: table.clone(),
+                            key: encoded.clone(),
+                        })?;
+                    let change = RowChange::delete(table.clone(), encoded.clone(), old);
+                    prepared.push((table, encoded, None, change));
+                }
+            }
+        }
+        let mut changes = Vec::new();
+        for (table, key, value, change) in prepared {
+            self.tables
+                .get_mut(&table)
+                .expect("prepared table")
+                .versions
+                .entry(key)
+                .or_default()
+                .push(RowVersion { generation, value });
+            changes.push(change);
+        }
+        self.generation = generation;
+        Ok(TransactionBatch {
+            transaction_id,
+            sequence,
+            generation,
+            changes,
+        })
+    }
+
     pub fn compact_before(&mut self, oldest_generation: u64) -> usize {
         let mut removed = 0;
         for table in self.tables.values_mut() {
@@ -178,7 +272,18 @@ impl Database {
     }
 }
 
-fn normalize_row(row: &mut Row) {
+/// Returns a complete row image with every schema column present. Missing
+/// nullable columns and explicit `NULL` values compare equal, so a folded
+/// edit that leaves the effective row unchanged is recognized as a net no-op.
+fn canonical_image(table: &Table, row: &Row) -> Row {
+    table
+        .columns
+        .iter()
+        .map(|(name, _column)| (name.clone(), row.get(name).cloned().unwrap_or(Value::Null)))
+        .collect()
+}
+
+pub(crate) fn normalize_row(row: &mut Row) {
     let old = std::mem::take(row);
     row.extend(old.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)));
 }

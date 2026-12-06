@@ -1,4 +1,6 @@
-use super::{execute, Column, Database, DatabaseError, Row, WriteOp};
+use super::{
+    execute, Column, Database, DatabaseError, Row, Transaction, TransactionError, WriteOp,
+};
 use crate::cache::{
     CacheError, CacheKey, CacheLookup, CacheReceipt, CacheStats, CacheStore, ReadView,
 };
@@ -41,6 +43,7 @@ pub enum ServiceError {
     Database(DatabaseError),
     Cache(CacheError),
     Consumer(ConsumerError),
+    Transaction(TransactionError),
     Binding(String),
     RequiredHitMiss,
 }
@@ -52,6 +55,7 @@ impl Display for ServiceError {
             Self::Database(e) => Display::fmt(e, f),
             Self::Cache(e) => Display::fmt(e, f),
             Self::Consumer(e) => Display::fmt(e, f),
+            Self::Transaction(e) => Display::fmt(e, f),
             Self::Binding(e) => write!(f, "query binding: {e}"),
             Self::RequiredHitMiss => write!(f, "cache hit was required"),
         }
@@ -77,6 +81,11 @@ impl From<CacheError> for ServiceError {
 impl From<ConsumerError> for ServiceError {
     fn from(v: ConsumerError) -> Self {
         Self::Consumer(v)
+    }
+}
+impl From<TransactionError> for ServiceError {
+    fn from(v: TransactionError) -> Self {
+        Self::Transaction(v)
     }
 }
 
@@ -157,6 +166,198 @@ impl CacheDialect {
                 Err(ServiceError::Consumer(error))
             }
         }
+    }
+
+    /// Begins an interactive transaction. The returned handle owns a private
+    /// database snapshot and a staged overlay; the service remains fully
+    /// usable (including other commits) while the handle is alive.
+    pub fn begin_transaction(&self) -> Transaction {
+        Transaction::new(self.database.clone(), self.cache.feed_watermark())
+    }
+
+    /// Alias for [`CacheDialect::begin_transaction`].
+    pub fn begin(&self) -> Transaction {
+        self.begin_transaction()
+    }
+
+    /// Alias for [`CacheDialect::begin_transaction`].
+    pub fn begin_tx(&self) -> Transaction {
+        self.begin_transaction()
+    }
+
+    /// Alias for [`CacheDialect::begin_transaction`].
+    pub fn start_transaction(&self) -> Transaction {
+        self.begin_transaction()
+    }
+
+    /// Alias for [`CacheDialect::open_transaction`].
+    pub fn open_transaction(&self) -> Transaction {
+        self.begin_transaction()
+    }
+
+    /// Alias for [`CacheDialect::begin_transaction`].
+    pub fn new_transaction(&self) -> Transaction {
+        self.begin_transaction()
+    }
+
+    /// Commits an interactive transaction: conflict-validates its read set,
+    /// applies the folded net change, and delivers exactly one contiguous
+    /// change-feed batch to the cache.
+    pub fn commit_transaction(
+        &mut self,
+        tx: Transaction,
+    ) -> Result<TransactionOutcome, ServiceError> {
+        tx.check_conflicts(&self.database)?;
+        let operations = tx.into_net_operations();
+        let transaction_id = self.next_transaction_id;
+        let sequence = self.next_sequence;
+        let batch = self
+            .database
+            .apply_net(transaction_id, sequence, operations)?;
+        self.next_transaction_id += 1;
+        self.next_sequence += 1;
+        let changes = batch.changes.len();
+        match self.consumer.apply(&batch, &mut self.cache) {
+            Ok(cache_report) => Ok(TransactionOutcome {
+                transaction_id,
+                sequence,
+                generation: batch.generation,
+                changes,
+                cache_report,
+            }),
+            Err(error) => {
+                self.cache.mark_feed_gap(sequence, sequence + 1);
+                Err(ServiceError::Consumer(error))
+            }
+        }
+    }
+
+    /// Alias for [`CacheDialect::commit_transaction`].
+    pub fn commit(&mut self, tx: Transaction) -> Result<TransactionOutcome, ServiceError> {
+        self.commit_transaction(tx)
+    }
+
+    /// Rolls back an interactive transaction by discarding its handle.
+    /// Staged writes never reached the database, feed or cache.
+    pub fn rollback_transaction(&mut self, tx: Transaction) {
+        drop(tx);
+    }
+
+    /// Alias for [`CacheDialect::rollback_transaction`].
+    pub fn rollback(&mut self, tx: Transaction) {
+        self.rollback_transaction(tx);
+    }
+
+    /// Runs a closure inside a transaction. A successful closure result is
+    /// returned after the transaction commits; an error aborts (rolls back)
+    /// the transaction and the error is propagated.
+    pub fn with_transaction<F, T>(&mut self, f: F) -> Result<T, ServiceError>
+    where
+        F: FnOnce(&mut Transaction) -> Result<T, ServiceError>,
+    {
+        let mut tx = self.begin_transaction();
+        match f(&mut tx) {
+            Ok(value) => {
+                self.commit_transaction(tx)?;
+                Ok(value)
+            }
+            Err(error) => {
+                drop(tx);
+                Err(error)
+            }
+        }
+    }
+
+    /// Closure-style transaction entry point; see
+    /// [`CacheDialect::with_transaction`].
+    pub fn transaction<F, T>(&mut self, f: F) -> Result<T, ServiceError>
+    where
+        F: FnOnce(&mut Transaction) -> Result<T, ServiceError>,
+    {
+        self.with_transaction(f)
+    }
+
+    /// Alias for [`CacheDialect::with_transaction`].
+    pub fn transactional<F, T>(&mut self, f: F) -> Result<T, ServiceError>
+    where
+        F: FnOnce(&mut Transaction) -> Result<T, ServiceError>,
+    {
+        self.with_transaction(f)
+    }
+
+    /// Service-style entry point for a query inside an existing transaction
+    /// handle (delegates to [`Transaction::query`]).
+    pub fn transaction_query(
+        &mut self,
+        tx: &mut Transaction,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryOutcome, ServiceError> {
+        tx.query(sql, params)
+    }
+
+    /// Alias for [`CacheDialect::transaction_query`].
+    pub fn tx_query(
+        &mut self,
+        tx: &mut Transaction,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryOutcome, ServiceError> {
+        self.transaction_query(tx, sql, params)
+    }
+
+    /// Alias for [`CacheDialect::transaction_query`].
+    pub fn query_transaction(
+        &mut self,
+        tx: &mut Transaction,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryOutcome, ServiceError> {
+        self.transaction_query(tx, sql, params)
+    }
+
+    /// Alias for [`CacheDialect::transaction_query`].
+    pub fn query_in_tx(
+        &mut self,
+        tx: &mut Transaction,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryOutcome, ServiceError> {
+        self.transaction_query(tx, sql, params)
+    }
+
+    /// Mode-aware variant of [`CacheDialect::transaction_query`]. The mode is
+    /// accepted for signature compatibility; transaction reads always execute
+    /// against the private snapshot/overlay and never touch the shared cache.
+    pub fn transaction_query_mode(
+        &mut self,
+        tx: &mut Transaction,
+        sql: &str,
+        params: &[Value],
+        mode: CacheMode,
+    ) -> Result<QueryOutcome, ServiceError> {
+        tx.query_mode(sql, params, mode)
+    }
+
+    /// Service-style entry point for staging a write on a transaction handle
+    /// (delegates to [`Transaction::write`]).
+    pub fn transaction_write(&mut self, tx: &mut Transaction, operation: WriteOp) {
+        tx.write(operation);
+    }
+
+    /// Alias for [`CacheDialect::transaction_write`].
+    pub fn tx_write(&mut self, tx: &mut Transaction, operation: WriteOp) {
+        self.transaction_write(tx, operation);
+    }
+
+    /// Alias for [`CacheDialect::transaction_write`].
+    pub fn write_transaction(&mut self, tx: &mut Transaction, operation: WriteOp) {
+        self.transaction_write(tx, operation);
+    }
+
+    /// Alias for [`CacheDialect::transaction_write`].
+    pub fn write_in_tx(&mut self, tx: &mut Transaction, operation: WriteOp) {
+        self.transaction_write(tx, operation);
     }
 
     pub fn query(

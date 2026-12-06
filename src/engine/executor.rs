@@ -19,10 +19,23 @@ pub fn execute(
     let table = database
         .table(&query.table)
         .ok_or_else(|| DatabaseError::UnknownTable(query.table.clone()))?;
+    execute_visible(table, query, params, table.visible_rows(generation))
+}
+
+/// Executes a query against an arbitrary visible-row stream. Interactive
+/// transactions use this with a snapshot stream overlaid by their staged
+/// mutations so their reads observe their own writes without touching the
+/// shared database or cache.
+pub fn execute_visible<'a>(
+    table: &super::Table,
+    query: &Query,
+    params: &[Value],
+    visible: impl Iterator<Item = (&'a String, &'a Row)>,
+) -> Result<Execution, DatabaseError> {
     validate_query(table, query)?;
     let mut matched = Vec::new();
     let mut scanned = 0;
-    for (_, row) in table.visible_rows(generation) {
+    for (_, row) in visible {
         scanned += 1;
         let is_match = query
             .predicate

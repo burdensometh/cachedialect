@@ -11,4 +11,6 @@ pub mod dialect;
 pub mod engine;
 pub mod oracle;
 
-pub use engine::{CacheDialect, CacheMode, QueryOutcome, ServiceError};
+pub use engine::{
+    CacheDialect, CacheMode, QueryOutcome, ServiceError, Transaction, TransactionError,
+};
