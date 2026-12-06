@@ -10,5 +10,10 @@ pub mod dependency;
 pub mod dialect;
 pub mod engine;
 pub mod oracle;
+pub mod receipt;
 
 pub use engine::{CacheDialect, CacheMode, QueryOutcome, ServiceError};
+pub use receipt::{
+    Receipt, ReceiptAudit, ReceiptContract, ReceiptEffect, ReceiptError, ReceiptFault,
+    ReceiptJournal, ReceiptKind, ReceiptLog, ReceiptState, ReceiptStore, ReclaimReport,
+};

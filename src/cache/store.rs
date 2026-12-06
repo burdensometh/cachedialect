@@ -247,18 +247,23 @@ impl CacheStore {
         CacheError::UnsafeFeed { expected, observed }
     }
 
-    pub fn reconcile(&mut self, database_generation: u64, feed_sequence: u64) {
+    /// Apply a feed reconciliation at `database_generation` / `feed_sequence`.
+    /// Returns the ids of entries that this pass conservatively retired.
+    pub fn reconcile(&mut self, database_generation: u64, feed_sequence: u64) -> Vec<u64> {
         self.generation = self.generation.max(database_generation);
         self.feed_watermark = feed_sequence;
         self.feed_safe = true;
+        let mut retired = Vec::new();
         for entry in self.entries.values_mut().flat_map(|v| v.iter_mut()) {
             if entry.invalidated_generation.is_none() {
                 entry.invalidated_generation = Some(database_generation);
                 entry.invalidation_reason =
                     Some("feed reconciliation conservatively retired the entry".into());
                 self.stats.invalidations += 1;
+                retired.push(entry.id);
             }
         }
+        retired
     }
 
     pub fn stats(&self) -> CacheStats {

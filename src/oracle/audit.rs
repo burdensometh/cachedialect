@@ -1,5 +1,6 @@
 use crate::cache::CacheStats;
 use crate::engine::CacheDialect;
+use crate::receipt::ReceiptAudit;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -22,6 +23,8 @@ pub struct AuditSnapshot {
     pub feed_safe: bool,
     pub entries: Vec<AuditEntry>,
     pub stats: CacheStats,
+    /// Unified persistent receipt contract audit (all three operation kinds).
+    pub receipts: ReceiptAudit,
 }
 
 pub fn audit_cache(service: &CacheDialect) -> AuditSnapshot {
@@ -47,5 +50,6 @@ pub fn audit_cache(service: &CacheDialect) -> AuditSnapshot {
         feed_safe: cache.feed_safe(),
         entries,
         stats: service.stats(),
+        receipts: service.receipt_audit(),
     }
 }
