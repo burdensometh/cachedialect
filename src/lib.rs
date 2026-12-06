@@ -9,6 +9,15 @@ pub mod changefeed;
 pub mod dependency;
 pub mod dialect;
 pub mod engine;
+pub mod events;
+pub mod feed;
+pub mod notify;
 pub mod oracle;
+pub mod stream;
+pub mod subscriber;
+pub mod subscription;
+pub mod subscriptions;
+pub mod watch;
 
 pub use engine::{CacheDialect, CacheMode, QueryOutcome, ServiceError};
+pub use subscription::*;
